@@ -92,7 +92,8 @@ public class Generator extends AbstractProcessor {
 <annotationProcessorPaths><path><groupId>{group}</groupId><artifactId>{scope}</artifactId>
 <version>1</version></path></annotationProcessorPaths>
 <annotationProcessors><annotationProcessor>processor.{scope}.Generator</annotationProcessor></annotationProcessors>
-<compilerArgs><arg>-Ascope={scope}</arg><arg>-Aoffset={offset}</arg></compilerArgs>'''
+<compilerArgs><arg>-Ascope={scope}</arg></compilerArgs>
+<compilerArgument>-Aoffset={offset}</compilerArgument>'''
 
     project = tmp_path / "project"
     main = project / "src/main/java/example/MainInput.java"
@@ -193,6 +194,17 @@ def test_active_compiler_executions_generate_and_run_both_scopes(tmp_path, layou
             assert files, filename
             assert all(int.from_bytes(path.read_bytes()[6:8], "big") == major for path in files), files
 
+    async def app(session, **arguments):
+        result = await application(session, "java_application", **arguments)
+        with transcript.open("a", encoding="utf-8") as output:
+            output.write(json.dumps({"arguments": arguments, "result": result}, ensure_ascii=False) + "\n")
+        assert result.get("ok") and result.get("startup_state") == "ready", result
+        return result
+
+    def assert_value(port, expected):
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
+            assert connection.recv(100).decode() == expected
+
     async def scenario():
         with (tmp_path / "mcp-stderr.log").open("w+", encoding="utf-8") as stderr:
             async with open_mcp_session(stderr, environment=env) as session:
@@ -205,18 +217,34 @@ def test_active_compiler_executions_generate_and_run_both_scopes(tmp_path, layou
                 assert (await run(session))["compiled_source_count"] > 0
                 port = reserve_local_port()
                 try:
-                    launched = await application(session, "java_application", action="launch", project_path=str(project),
+                    launched = await app(session, action="launch", project_path=str(project),
                         main_class="example.App", java_home=java, build_java_home=java,
                         app_args=[str(port)], ready_port=port, jdwp_port=reserve_local_port())
-                    assert launched.get("startup_state") == "ready", launched
-                    with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
-                        assert connection.recv(100).decode() == "22"
+                    assert_value(port, "22")
+                    restarted = await app(session, action="restart", hotswap=False)
+                    assert restarted["pid"] != launched["pid"], restarted
+                    assert_value(port, "22")
+                    main.write_text(main.read_text().replace("VALUE=20", "VALUE=30"), encoding="utf-8")
+                    await app(session, action="restart")
+                    assert_value(port, "32")
+                    assert (await run(session))["compiled_source_count"] > 0
+                    assert (await run(session))["compiled_source_count"] == 0
                 finally:
                     await application(session, "java_application", action="stop")
         with (tmp_path / "reopen-stderr.log").open("w+", encoding="utf-8") as stderr:
             async with open_mcp_session(stderr, environment=env) as session:
                 assert (await run(session))["compiled_source_count"] == 0
                 assert_class_versions()
+                port = reserve_local_port()
+                try:
+                    await app(session, action="launch", project_path=str(project),
+                        main_class="example.App", java_home=java, build_java_home=java,
+                        app_args=[str(port)], ready_port=port, jdwp_port=reserve_local_port())
+                    assert_value(port, "32")
+                    await app(session, action="restart", hotswap=False)
+                    assert_value(port, "32")
+                finally:
+                    await application(session, "java_application", action="stop")
         assert not list((project / "target").rglob("*.class")), "MCP must not invoke native compiler goals"
 
     anyio.run(scenario)

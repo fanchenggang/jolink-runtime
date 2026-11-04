@@ -5,7 +5,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.jolink</groupId>
   <artifactId>jolink-maven-probe</artifactId>
-  <version>0.1.0-fasttest33</version>
+  <version>0.1.0-fasttest34</version>
   <packaging>maven-plugin</packaging>
 
   <name>joLink Maven Build World Probe</name>
@@ -19,6 +19,13 @@
   </properties>
 
   <dependencies>
+    <!-- Maven's API realm does not export the CLI classes used to parse
+         compilerArgument. Keep this dependency in the Probe plugin realm. -->
+    <dependency>
+      <groupId>org.codehaus.plexus</groupId>
+      <artifactId>plexus-utils</artifactId>
+      <version>3.5.1</version>
+    </dependency>
     <dependency>
       <groupId>org.apache.maven</groupId>
       <artifactId>maven-plugin-api</artifactId>
