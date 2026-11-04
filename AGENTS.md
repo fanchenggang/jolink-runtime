@@ -44,6 +44,13 @@
 - 这些工作归入对应的launch/compiler/service模块；adapter只负责委托和JDWP操作。
 - 移动逻辑后删除旧实现，不保留两套路径，也不为拆分创造空抽象。
 
+## 上游已修好就提示同步
+
+本仓库 fork 自 https://github.com/L1ch404/jolink-runtime ，远程名是 `upstream`。
+着手改 joLink 以解决当前问题之前，先 `git fetch upstream`，看 `upstream/main` 相对当前分支是否已有提交修的就是这个问题。
+已经修好就停下来，说明对应提交，提示用户去同步上游。不要在本地把同一处再实现一遍。
+用户没有明确要求合并或推送时，不要自行 merge、rebase 或 push。
+
 ## 提交前先说明
 
 - 默认先说明改了什么、实际测了什么、还有什么问题，交给用户review。
