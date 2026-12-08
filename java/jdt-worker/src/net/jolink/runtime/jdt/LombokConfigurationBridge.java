@@ -34,6 +34,7 @@ final class LombokConfigurationBridge {
     private final Method description;
     private final Method resolveFile;
     private final Method forUri;
+    private final Method forDirectory;
     private final Method resolveValue;
     private final Constructor<?> resolverConstructor;
     private final Object cache;
@@ -61,6 +62,7 @@ final class LombokConfigurationBridge {
         Class<?> reporterType = loader.loadClass("lombok.core.configuration.ConfigurationProblemReporter");
         cache = cacheType.getConstructor().newInstance();
         forUri = cacheType.getMethod("forUri", URI.class);
+        forDirectory = fileType.getMethod("forDirectory", java.io.File.class);
         parsed = mapperType.getMethod("parsed", fileType);
         description = fileType.getDeclaredMethod("description");
         description.setAccessible(true);
@@ -106,7 +108,7 @@ final class LombokConfigurationBridge {
         }
         if (System.getProperty("lombok.disableConfig") != null) {
             List<String> groups = new ArrayList<>();
-            for (Path directory : directories(originals).keySet()) {
+            for (Path directory : directories(originals)) {
                 groups.add(groupJson(directory, "disabled", new TreeSet<>()));
             }
             return response(groups);
@@ -127,7 +129,10 @@ final class LombokConfigurationBridge {
                             }
                         }
                     }
-                    return bridge.resolver(original == null ? source : original.toUri(), null);
+                    Object configurationFile = original == null
+                            ? invoke(bridge.forUri, bridge.cache, source)
+                            : invoke(bridge.forDirectory, null, original.getParent().toFile());
+                    return bridge.resolver(configurationFile, null);
                 });
         bridge.configuration.getMethod("overrideConfigurationResolverFactory", bridge.factoryType).invoke(null, factory);
         return response(groups);
@@ -137,9 +142,12 @@ final class LombokConfigurationBridge {
         @SuppressWarnings("unchecked")
         Map<String, Object> keys = (Map<String, Object>) keyType.getMethod("registeredKeys").invoke(null);
         List<String> groups = new ArrayList<>();
-        for (Map.Entry<Path, Path> entry : directories(originals).entrySet()) {
+        for (Path directory : directories(originals)) {
             Set<String> inputs = new TreeSet<>();
-            Object resolver = resolver(entry.getValue().toUri(), inputs);
+            // forUri requires an existing source file; logical APT output has
+            // not been written to the native build directory. Start the same
+            // native resolver at its directory without creating business files.
+            Object resolver = resolver(invoke(forDirectory, null, directory.toFile()), inputs);
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             for (Map.Entry<String, Object> key : new TreeMap<>(keys).entrySet()) {
                 addDigest(digest, key.getKey());
@@ -147,12 +155,12 @@ final class LombokConfigurationBridge {
             }
             StringBuilder hash = new StringBuilder();
             for (byte value : digest.digest()) hash.append(String.format("%02x", value & 0xff));
-            groups.add(groupJson(entry.getKey(), hash.toString(), inputs));
+            groups.add(groupJson(directory, hash.toString(), inputs));
         }
         return groups;
     }
 
-    private Object resolver(URI source, Set<String> inputs) throws Exception {
+    private Object resolver(Object configurationFile, Set<String> inputs) throws Exception {
         Object mapper = nativeMapper;
         if (inputs != null) mapper = Proxy.newProxyInstance(loader, new Class<?>[]{mapperType}, (proxy, method, arguments) -> {
             Object file = arguments[0];
@@ -163,16 +171,7 @@ final class LombokConfigurationBridge {
             inputs.addAll(missingImports.getOrDefault(name, java.util.Collections.emptySet()));
             return result;
         });
-        Object start;
-        if (source != null && "file".equalsIgnoreCase(source.getScheme()) && !Files.exists(Paths.get(source))) {
-            // APT output lives only in the private workspace. Ask Lombok's own
-            // directory resolver about its native origin without creating files
-            // in the user's generated-source directory.
-            Method forDirectory = fileType.getDeclaredMethod("forDirectory", java.io.File.class);
-            forDirectory.setAccessible(true);
-            start = invoke(forDirectory, null, Paths.get(source).getParent().toFile());
-        } else start = invoke(forUri, cache, source);
-        return resolverConstructor.newInstance(start, mapper);
+        return resolverConstructor.newInstance(configurationFile, mapper);
     }
 
     private String physicalPath(Object file) throws Exception {
@@ -191,9 +190,9 @@ final class LombokConfigurationBridge {
         return Paths.get((String) invoke(description, file)).toAbsolutePath().normalize().toString();
     }
 
-    private static Map<Path, Path> directories(Map<Path, Path> originals) {
-        Map<Path, Path> result = new TreeMap<>();
-        for (Path source : originals.values()) result.putIfAbsent(source.getParent(), source);
+    private static Set<Path> directories(Map<Path, Path> originals) {
+        Set<Path> result = new TreeSet<>();
+        for (Path source : originals.values()) result.add(source.getParent());
         return result;
     }
 
