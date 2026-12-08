@@ -14,6 +14,8 @@ class LombokConfigurationInputs:
         self.stamps: dict[str, list[int] | None] = {}
         self.dirty: set[Path] = set()
         self._mapped: dict[Path, Path] | None = None
+        self.generated_roots = ()
+        self.generated_dirty = set()
 
     @staticmethod
     def _stamp(path: str) -> list[int] | None:
@@ -46,7 +48,8 @@ class LombokConfigurationInputs:
             path.write_text("".join(
                 encode(private) + "\t" + encode(source) + "\n"
                 for source, private in sorted(mapped.items(), key=lambda item: str(item[0]))
-            ), encoding="utf-8")
+            ) + "".join("R\t" + encode(item["private"]) + "\t" + encode(item["original"]) + "\n"
+                        for item in self.generated_roots), encoding="utf-8")
         result = client.command("LOMBOK_CONFIG\t" + encode(path))
         if result.get("ok") is not True:
             from .jdt_compile_session import JdtCompileError
@@ -56,11 +59,19 @@ class LombokConfigurationInputs:
                    if self.groups.get(directory, {}).get("fingerprint") != group["fingerprint"]}
         self.dirty.intersection_update(mapped)
         self.dirty.update(source for source in mapped if str(source.parent) in changed)
+        for item in self.generated_roots:
+            if any(Path(directory).is_relative_to(item["original"]) for directory in changed):
+                self.generated_dirty.add(item["name"])
+                self.dirty.update(source for source in mapped if any(source.is_relative_to(root) for root in item["roots"]))
         self.groups = groups
         self.stamps = {input_path: self._stamp(input_path)
                        for group in groups.values() for input_path in group["inputs"]}
         self._mapped = mapped
         return self.dirty
 
-    def built(self) -> None:
+    def built(self, client=None, sources=None) -> None:
+        if self.generated_roots and client is not None:
+            # Newly generated packages become tracked once, after their build.
+            self.refresh(client, sources, force=True)
         self.dirty.clear()
+        self.generated_dirty.clear()

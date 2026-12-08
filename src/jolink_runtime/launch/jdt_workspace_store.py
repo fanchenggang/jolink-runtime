@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 from ..core.diagnostic_logging import log_diagnostic
+from .workspace_ownership import try_workspace_lock, worker_uses_workspace
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,31 @@ def jolink_cache_root() -> Path:
     else:
         base = Path.home() / ".cache"
     return base / "jolink-runtime"
+
+
+def _remove_workspace(root: Path) -> None:
+    # JDT can write class files beyond MAX_PATH even when Windows long paths
+    # are disabled for Python. Use extended paths for the entire removal walk.
+    path = os.path.abspath(root)
+    if os.name == "nt" and not path.startswith("\\\\?\\"):
+        path = (
+            "\\\\?\\UNC\\" + path[2:]
+            if path.startswith("\\\\")
+            else "\\\\?\\" + path
+        )
+    try:
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            # An absent root is normal on first use. A missing child while the
+            # root remains is a cleanup failure, not permission to reuse it.
+            if os.path.lexists(path):
+                raise
+    except OSError as exc:
+        raise JdtWorkspaceStoreError(
+            "JDT_WORKSPACE_CLEANUP_FAILED",
+            f"Cannot remove the stale JDT workspace {root}: {exc}",
+        ) from exc
 
 
 def _canonical_json(value: dict[str, Any]) -> bytes:
@@ -61,6 +87,19 @@ def _changed_fields(previous: dict, current: dict, prefix: str = "") -> list[str
     return changed
 
 
+def replace_workspace_file(temporary: Path, target: Path) -> None:
+    """Publish one complete file when a short-lived Windows reader releases it."""
+    for delay in (0.02, 0.05, 0.1):
+        try:
+            temporary.replace(target)
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in {5, 32}:
+                raise
+            time.sleep(delay)
+    temporary.replace(target)
+
+
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -68,7 +107,7 @@ def _atomic_json(path: Path, value: dict[str, Any]) -> None:
         with temporary.open("wb") as stream:
             stream.write(_canonical_json(value) + b"\n")
             stream.flush()
-        temporary.replace(path)
+        replace_workspace_file(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -83,6 +122,7 @@ class JdtWorkspaceLease:
         state_file: Path,
         identity: dict[str, Any],
         reusable: bool,
+        ownership=None,
     ) -> None:
         self.root = root
         self.state_file = state_file
@@ -91,6 +131,7 @@ class JdtWorkspaceLease:
         self.reusable = bool(reusable)
         self._initialized = reusable
         self._released = False
+        self._ownership = ownership
 
     def _write_state(self, *, clean_shutdown: bool) -> None:
         _atomic_json(
@@ -105,7 +146,7 @@ class JdtWorkspaceLease:
         )
 
     def reset_for_full(self) -> None:
-        shutil.rmtree(self.root, ignore_errors=True)
+        _remove_workspace(self.root)
         self.reusable = False
         self._initialized = False
 
@@ -134,8 +175,13 @@ class JdtWorkspaceLease:
         if self._released:
             return
         self._released = True
-        if self._initialized and self.root.is_dir():
-            self._write_state(clean_shutdown=clean)
+        try:
+            if self._initialized and self.root.is_dir():
+                self._write_state(clean_shutdown=clean)
+        finally:
+            if self._ownership is not None:
+                self._ownership.close()
+                self._ownership = None
 
 
 class JdtWorkspaceStore:
@@ -160,7 +206,28 @@ class JdtWorkspaceStore:
                 + os.path.normcase(str(module_root.resolve(strict=False)))
             ).encode("utf-8", errors="surrogateescape")
         ).hexdigest()[:24]
-        root = self.root / project_key
+        # Lock outside the removable directory. Parallel MCP sessions must not
+        # delete or reopen another live Worker's mutable Eclipse state.
+        slot = 0
+        while True:
+            root = self.root / (project_key if slot == 0 else f"{project_key}-{slot}")
+            ownership = try_workspace_lock(root.with_name(root.name + ".lease"))
+            if ownership is not None:
+                try:
+                    if not worker_uses_workspace(root):
+                        break
+                except BaseException:
+                    ownership.close()
+                    raise
+                ownership.close()
+            slot += 1
+        try:
+            return self._claim_owned(root, identity, ownership)
+        except BaseException:
+            ownership.close()
+            raise
+
+    def _claim_owned(self, root: Path, identity: dict[str, Any], ownership) -> JdtWorkspaceLease:
         state_file = root / "state.json"
         identity_fingerprint = _fingerprint(identity)
         state = self._read_json(state_file)
@@ -190,12 +257,13 @@ class JdtWorkspaceStore:
             lambda: json.dumps(_changed_fields(previous_fields, identity), ensure_ascii=True),
         )
         if not reusable:
-            shutil.rmtree(root, ignore_errors=True)
+            _remove_workspace(root)
         lease = JdtWorkspaceLease(
             root=root,
             state_file=state_file,
             identity=identity,
             reusable=reusable,
+            ownership=ownership,
         )
         return lease
 

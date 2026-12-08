@@ -13,6 +13,15 @@ final class ModuleWorkspace {
     final Set<IProject> testProjects = new HashSet<>();
     boolean reopened;
     private IWorkspace workspace;
+    private final Set<String> processorInvalidations = new LinkedHashSet<>();
+
+    void invalidateProcessors(Collection<String> names) {
+        for (String name : names) {
+            if (projects.stream().noneMatch(project -> project.getName().equals(name)))
+                throw new IllegalArgumentException("Unknown processor scope: " + name);
+        }
+        processorInvalidations.addAll(names);
+    }
 
     void initialize(java.nio.file.Path specification, boolean reuse) throws Exception {
         Properties properties = new Properties();
@@ -71,7 +80,12 @@ final class ModuleWorkspace {
                     if (file.exists()) file.touch(monitor);
                 }
             }
+            for (IProject project : projects) {
+                if (processorInvalidations.contains(project.getName()))
+                    project.build(IncrementalProjectBuilder.CLEAN_BUILD, monitor);
+            }
             workspace.build(kind, monitor);
+            processorInvalidations.clear();
         } finally {
             for (OutputChanges observer : observers.values()) workspace.removeResourceChangeListener(observer);
         }

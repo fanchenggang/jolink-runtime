@@ -298,6 +298,8 @@ def runtime_options(execution, project):
 
 def run_test_executions(runner, project, attempt, directory):
     groups = execution_groups(getattr(project, "test_executions", ()), attempt.tests)
+    groups = [(execution, selectors[offset:offset + 64])
+              for execution, selectors in groups for offset in range(0, len(selectors), 64)]
     deadline = time.monotonic() + attempt.timeout_seconds
     results, notices, ids = [], set(), []
     for index, (execution, selectors) in enumerate(groups):
@@ -341,6 +343,7 @@ def run_test_executions(runner, project, attempt, directory):
             attempt_directory=group_directory,
             output_log=output_log,
             timeout_seconds=remaining,
+            **({"discovery": True} if getattr(attempt, "operation", "run") == "discover" else {}),
             owner=attempt.owner,
         )
         results.append(result)
@@ -369,5 +372,11 @@ def run_test_executions(runner, project, attempt, directory):
         failures=tuple(failures[:8]),
         failures_truncated=len(failures) > 8
         or any(r.failures_truncated for r in results),
+        test_jvms=tuple(dict.fromkeys(jvm for r in results for jvm in r.test_jvms)),
+        outcomes=tuple(pair for r in results for pair in r.outcomes),
+        failed_selectors=tuple(dict.fromkeys(s for r in results for s in r.failed_selectors)),
+        rerun_expanded_selectors=tuple(dict.fromkeys(s for r in results for s in r.rerun_expanded_selectors)),
+        rerun_incomplete=any(r.rerun_incomplete for r in results),
+        discovered_tests=tuple({item["selector"]: item for r in results for item in r.discovered_tests}.values()),
     )
     return merged, ids, sorted(notices)

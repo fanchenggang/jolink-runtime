@@ -15,7 +15,9 @@ import time
 import uuid
 import zipfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
 from typing import Any, Sequence
 
 from .contracts import BuildOperationSpec
@@ -109,22 +111,35 @@ class FastTestAssets:
         )
 
 
-def _contains_class(entry: Path, relative: str) -> bool:
-    if entry.is_dir():
-        return (entry / relative).is_file()
-    if not entry.is_file() or entry.suffix.casefold() != ".jar":
-        return False
-    try:
-        with zipfile.ZipFile(entry) as archive:
-            return relative in archive.namelist()
-    except (OSError, zipfile.BadZipFile):
-        return False
-
-
 _JUNIT_PLATFORM_LAUNCHER_CLASSES = (
     "org/junit/platform/launcher/core/LauncherFactory.class",
     "org/junit/platform/launcher/listeners/SummaryGeneratingListener.class",
 )
+_JUNIT_ENGINE = "org/junit/platform/engine/TestEngine.class"
+_JUNIT5_CLASSES = (*_JUNIT_PLATFORM_LAUNCHER_CLASSES, "org/junit/platform/engine/discovery/DiscoverySelectors.class")
+_JUNIT4_CLASS = "org/junit/runner/JUnitCore.class"
+_TESTNG_CLASSES = ("org/testng/TestNG.class", "org/testng/TestListenerAdapter.class", "org/testng/xml/XmlSuite.class")
+_FRAMEWORK_CLASSES = {*_JUNIT5_CLASSES, _JUNIT_ENGINE, _JUNIT4_CLASS, *_TESTNG_CLASSES}
+
+
+@lru_cache(maxsize=1024)
+def _jar_framework_classes(entry: Path, identity: tuple[int, ...]) -> frozenset[str]:
+    # The file identity in the key also invalidates a jar replaced at the same path.
+    with zipfile.ZipFile(entry) as archive:
+        return frozenset(name for name in _FRAMEWORK_CLASSES if name in archive.NameToInfo)
+
+
+def _contains_class(entry: Path, relative: str) -> bool:
+    try:
+        metadata = entry.stat()
+        if S_ISDIR(metadata.st_mode):
+            return (entry / relative).is_file()
+        if not S_ISREG(metadata.st_mode) or entry.suffix.casefold() != ".jar":
+            return False
+        identity = (metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns)
+        return relative in _jar_framework_classes(entry, identity)
+    except (OSError, zipfile.BadZipFile):
+        return False
 
 
 def _numeric_version(value: str) -> tuple[int, ...] | None:
@@ -154,9 +169,8 @@ def complete_test_runtime_classpath(
     ):
         return normalized
 
-    engine_class = "org/junit/platform/engine/TestEngine.class"
     for engine in normalized:
-        if not _contains_class(engine, engine_class) or not engine.is_file():
+        if not _contains_class(engine, _JUNIT_ENGINE) or not engine.is_file():
             continue
         version_directory = engine.parent
         artifact_directory = version_directory.parent
@@ -190,23 +204,15 @@ def complete_test_runtime_classpath(
 def detect_test_framework(classpath: Sequence[Path]) -> str:
     has_junit5 = all(
         any(_contains_class(entry, name) for entry in classpath)
-        for name in (
-            _JUNIT_PLATFORM_LAUNCHER_CLASSES[0],
-            "org/junit/platform/engine/discovery/DiscoverySelectors.class",
-            _JUNIT_PLATFORM_LAUNCHER_CLASSES[1],
-        )
+        for name in _JUNIT5_CLASSES
     )
     has_junit4 = any(
-        _contains_class(entry, "org/junit/runner/JUnitCore.class")
+        _contains_class(entry, _JUNIT4_CLASS)
         for entry in classpath
     )
     has_testng = all(
         any(_contains_class(entry, name) for entry in classpath)
-        for name in (
-            "org/testng/TestNG.class",
-            "org/testng/TestListenerAdapter.class",
-            "org/testng/xml/XmlSuite.class",
-        )
+        for name in _TESTNG_CLASSES
     )
     available = sum((has_junit5, has_junit4, has_testng))
     if available > 1:
@@ -283,6 +289,12 @@ class FastTestResult:
     failures: tuple[dict[str, Any], ...]
     failures_truncated: bool
     log_path: Path
+    failed_selectors: tuple[str, ...] = ()
+    rerun_expanded_selectors: tuple[str, ...] = ()
+    rerun_incomplete: bool = False
+    discovered_tests: tuple[dict[str, str], ...] = ()
+    outcomes: tuple[tuple[str, str], ...] = ()
+    test_jvms: tuple[str, ...] = ()
 
 
 class FastTestRunner:
@@ -305,6 +317,7 @@ class FastTestRunner:
         run_order: str = "",
         framework_options: dict[str, str] | None = None,
         output_log: TestOutputLog | None = None,
+        discovery: bool = False,
     ) -> FastTestResult:
         if not selectors or len(selectors) > 64:
             raise FastTestError(
@@ -470,6 +483,8 @@ class FastTestRunner:
             test_run_id,
             "--framework",
             framework,
+            "--mode",
+            "discover" if discovery else "run",
             "--run-order",
             run_order,
             "--options-file",
@@ -562,7 +577,7 @@ class FastTestRunner:
             )
         test_count = int(terminal.get("tests", 0))
         failed_count = int(terminal.get("failed_count", 0))
-        if test_count <= 0 and failed_count <= 0:
+        if test_count <= 0 and failed_count <= 0 and not discovery:
             raise FastTestError(
                 "TEST_SELECTION_EMPTY",
                 "The selected framework discovered no matching tests.",
@@ -570,6 +585,11 @@ class FastTestRunner:
         visible_failures = tuple(
             dict(value) for value in failures[:8] if isinstance(value, dict)
         )
+        outcome_file = attempt_directory / "outcomes.jsonl"
+        outcomes = ()
+        if outcome_file.exists():
+            with outcome_file.open(encoding="utf-8") as stream:
+                outcomes = tuple(tuple(json.loads(line)) for line in stream)
         return FastTestResult(
             test_run_id=test_run_id,
             framework=str(terminal.get("framework", framework)),
@@ -586,6 +606,12 @@ class FastTestRunner:
             failures=visible_failures,
             failures_truncated=failed_count > len(visible_failures),
             log_path=log,
+            outcomes=outcomes,
+            test_jvms=(str(java_executable),),
+            failed_selectors=tuple(terminal.get("failed_selectors", ())),
+            rerun_expanded_selectors=tuple(terminal.get("rerun_expanded_selectors", ())),
+            rerun_incomplete=terminal.get("rerun_incomplete", failed_count > 0 and "failed_selectors" not in terminal),
+            discovered_tests=tuple(terminal.get("discovered_tests", ())),
         )
 
     def close(self, *, deadline: float | None = None) -> bool:

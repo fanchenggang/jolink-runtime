@@ -2,7 +2,7 @@
   "class_major": 52,
   "probe_version": "0.1.0-modules2",
   "schema": "jolink.gradle-build-world-probe.product-lock.v1",
-  "sha256": "41a8cc42b668ca5660f8ace77139fb57e5e7f6e728d51389265e3522ec7744a0",
+  "sha256": "7a2469fdac1e764ccbbd89d8de938b1b4fbb29a07c0f0b1bb0b152efb0c51db9",
   "supported_gradle_versions": [
     "7.4.2",
     "8.10",

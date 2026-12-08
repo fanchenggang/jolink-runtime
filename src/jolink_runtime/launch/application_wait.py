@@ -8,10 +8,8 @@ from dataclasses import dataclass
 from ..core.models import RuntimeAction
 
 WAIT_NEXT_STEP = (
-    "The task is still running in the background. Choose a suitable waiting "
-    "interval based on its current stage; you can use sleep or PowerShell "
-    "Start-Sleep before calling java_status(action='status'). Avoid rapid "
-    "repeated queries and do not submit this task again."
+    "The task continues in the background. Use java_status(action='wait') with its original ID. "
+    "Do not submit the task again."
 )
 _LAUNCH_FINISHED = {"runtime_active", "failed", "cancelled", "stopped"}
 

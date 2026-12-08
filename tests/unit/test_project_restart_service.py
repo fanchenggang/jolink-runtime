@@ -44,7 +44,7 @@ def running(tmp_path, monkeypatch):
     prepared = ProjectUpdatePlan(attempt_directory=tmp_path, project_session=session,
                                  jdt_build_world_plan=plan)
     runtime = JavaRuntime()
-    runtime._proc._process = SimpleNamespace(pid=1, is_alive=lambda: True)
+    runtime._proc._process = SimpleNamespace(pid=1, owned=False, is_alive=lambda: True)
     runtime._last_project_request = object()
     runtime._project_sessions["active"] = session
     runtime._project_update_plans["active"] = prepared

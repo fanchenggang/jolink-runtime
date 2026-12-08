@@ -19,7 +19,7 @@ from .configuration_inputs import (
     preparation_stamps,
 )
 
-_SCHEMA = "jolink.fast-test-world.v14"
+_SCHEMA = "jolink.fast-test-world.v15"
 
 
 def _paths(values) -> tuple[Path, ...]:
@@ -56,6 +56,7 @@ def _world_configuration_files(world):
 
 class FastTestCache:
     def __init__(self, root: Path | None = None) -> None:
+        self.last_miss_reason = "no_saved_model"
         self.root = root or jolink_cache_root() / "fast-test"
 
     def _directory(self, project: Path, build_system: str) -> Path:
@@ -78,17 +79,20 @@ class FastTestCache:
         except (OSError, json.JSONDecodeError):
             return False
 
-    def load(self, project: Path, build_system: str, *, build_preferences=None):
+    def load(self, project: Path, build_system: str, *, build_preferences=None, include_snapshot=False):
         path = self._directory(project, build_system) / "build-world.json"
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            if raw.get("schema") != _SCHEMA or not self.snapshot_is_current(
-                project, build_system, raw, build_preferences=build_preferences
-            ):
+            if raw.get("schema") != _SCHEMA:
+                self.last_miss_reason = "cache_schema_changed"
+                return None
+            reason = self.snapshot_miss_reason(project, build_system, raw, build_preferences=build_preferences)
+            if reason:
+                self.last_miss_reason = reason
                 return None
             world = raw["world"]
             toolchain = raw["build_jdk"]
-            return (
+            cached = (
                 JavaTestBuildWorld(
                     compilation_configuration=dict(world["compilation_configuration"]),
                     configuration_stamps=dict(raw["inputs"]),
@@ -142,7 +146,12 @@ class FastTestCache:
                     detected_compiler_major_version=toolchain.get("compiler_major_version"),
                 ),
             )
-        except (KeyError, TypeError, ValueError, OSError, json.JSONDecodeError):
+            if include_snapshot:
+                snapshot = {k: v for k, v in raw.items() if k not in {"schema", "world", "build_jdk"}}
+                return (*cached, snapshot)
+            return cached
+        except (KeyError, TypeError, ValueError, OSError, json.JSONDecodeError) as error:
+            self.last_miss_reason = "no_saved_model" if isinstance(error, FileNotFoundError) else "unreadable_saved_model"
             return None
 
     def save(self, world: JavaTestBuildWorld, build_jdk: JavaToolchainCandidate, *, configuration_snapshot=None) -> None:
@@ -221,28 +230,34 @@ class FastTestCache:
 
     @staticmethod
     def snapshot_is_current(project, build_system, snapshot, *, build_preferences=None):
+        return FastTestCache.snapshot_miss_reason(project, build_system, snapshot, build_preferences=build_preferences) is None
+
+    @staticmethod
+    def snapshot_miss_reason(project, build_system, snapshot, *, build_preferences=None):
         """Compare the supplied model's baseline, never substitute a disk model."""
         try:
             if build_preferences_key(snapshot.get("build_preferences"), build_system) != build_preferences_key(
                 build_preferences, build_system
             ):
-                return False
+                return "build_preferences_changed"
             prepared = preparation_stamps(
                 snapshot.get("preparation_inputs", ()),
                 snapshot.get("preparation_roots", ()),
                 snapshot.get("preparation_resource_sets", ()),
             )
             if snapshot.get("preparation_stamps") != prepared:
-                return False
+                return "preparation_inputs_changed"
             if snapshot.get("environment_inputs") != _environment_inputs(
                 snapshot.get("environment_inputs", ())
             ):
-                return False
-            return snapshot.get("inputs") == _inputs(
+                return "environment_changed"
+            if snapshot.get("inputs") != _inputs(
                 project, build_system, snapshot.get("configuration_files", ())
-            )
+            ):
+                return "build_configuration_changed"
+            return None
         except OSError:
-            return False
+            return "cache_input_unreadable"
 
 
 __all__ = ["FastTestCache"]

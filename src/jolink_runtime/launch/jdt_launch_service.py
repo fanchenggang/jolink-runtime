@@ -31,7 +31,7 @@ class JdtLaunchService:
         try:
             request = getattr(prepared, "request", None)
             preferences = apply_build_preferences(
-                IdeaEnvironmentImporter().import_preferences(plan.project_root),
+                IdeaEnvironmentImporter().import_for_build(plan.project_root, prepared.build_system),
                 build_java_home=getattr(request, "build_java_home", None),
                 maven_home=getattr(request, "maven_home", None),
                 maven_settings=getattr(request, "maven_settings", None),

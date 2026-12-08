@@ -25,9 +25,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from ..core.diagnostic_logging import log_diagnostic
+from ..core.diagnostic_logging import log_diagnostic, stderr_tail
 from .build_world_identity import build_world_fingerprint
 from .java_source_layout import source_relative_path
+from .jdt_workspace_store import replace_workspace_file
 from .lombok_configuration import LombokConfigurationInputs
 from .process_tree import ProcessTreeHandle, ProcessTreeTerminator
 from .product_assets import canonical_lf_bytes
@@ -574,6 +575,8 @@ class JdtWorkerClient:
         self._close_lock = threading.Lock()
         self._closed = False
         self._frames: queue.Queue[str | None] = queue.Queue()
+        self._last_operation = "startup"
+        self._exit_details = None
         self._reader = threading.Thread(target=self._read_stdout, daemon=True)
         self._reader.start()
 
@@ -583,9 +586,32 @@ class JdtWorkerClient:
             for line in self.process.stdout:
                 self._frames.put(line.rstrip("\r\n"))
         finally:
-            self._frames.put(None)
+            try:
+                if not self._closed:
+                    self._exit_evidence(self._last_operation)
+            finally:
+                self._frames.put(None)
 
-    def receive(self, timeout: float | None = None) -> dict[str, Any]:
+    def _exit_evidence(self, operation):
+        with self._close_lock:
+            if self._exit_details is None:
+                path = getattr(self._stderr_stream, "name", None)
+                try:
+                    code = self.process.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    code = None
+                self._exit_details = {
+                    "mcp_pid": os.getpid(), "worker_pid": self.process.pid, "operation": operation,
+                    "exit_code": code, "stderr_tail": stderr_tail(Path(path)) if isinstance(path, str) else [],
+                }
+                logger.error("jdt.worker.stream_closed %s", json.dumps(self._exit_details))
+            return self._exit_details
+
+    def _closed_stream(self, message: str, operation: str) -> JdtCompileError:
+        return JdtCompileError("JDT_WORKER_EXITED", message,
+                               context={"worker_exit": self._exit_evidence(operation)})
+
+    def receive(self, timeout: float | None = None, *, operation: str = "startup") -> dict[str, Any]:
         try:
             line = self._frames.get(
                 timeout=self.timeout if timeout is None else timeout
@@ -596,10 +622,7 @@ class JdtWorkerClient:
                 "Timed out waiting for a JDT Worker response.",
             ) from error
         if line is None:
-            raise JdtCompileError(
-                "JDT_WORKER_EXITED",
-                "The JDT Worker exited before returning a response.",
-            )
+            raise self._closed_stream("The JDT Worker output closed before returning a response.", operation)
         try:
             frame = json.loads(line)
         except json.JSONDecodeError as error:
@@ -620,20 +643,16 @@ class JdtWorkerClient:
         *,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        operation = command.partition("\t")[0]
+        self._last_operation = operation
         if self.process.stdin is None:
-            raise JdtCompileError(
-                "JDT_WORKER_EXITED",
-                "The JDT Worker input stream is unavailable.",
-            )
+            raise self._closed_stream("The JDT Worker input stream is unavailable.", operation)
         try:
             self.process.stdin.write(command + "\n")
             self.process.stdin.flush()
         except (BrokenPipeError, OSError) as error:
-            raise JdtCompileError(
-                "JDT_WORKER_EXITED",
-                "The JDT Worker input stream closed unexpectedly.",
-            ) from error
-        return self.receive(timeout=timeout)
+            raise self._closed_stream("The JDT Worker input stream closed unexpectedly.", operation) from error
+        return self.receive(timeout=timeout, operation=operation)
 
     def close(self) -> bool:
         with self._close_lock:
@@ -944,6 +963,7 @@ class PersistentJdtCompileSession:
         max_heap_mb: int = 2048,
         timeout: float = 600.0,
         preserve_root_on_close: bool = False,
+        module_root: Path | None = None,
     ) -> None:
         self.root = root.expanduser().resolve(strict=False)
         self.candidate = candidate
@@ -1001,6 +1021,11 @@ class PersistentJdtCompileSession:
         )
         self.java_agents = tuple(java_agents)
         self._lombok = LombokConfigurationInputs(self.root, enabled=bool(self.java_agents))
+        from .processor_inputs import ProcessorInputs
+        self._processor_inputs = ProcessorInputs(({
+            "module_root": str(module_root), "name": "plain-fixture", "scope": "main",
+            "source_roots": [str(p) for p in self.source_roots],
+        },) if module_root is not None else ())
         self.processor_names = tuple(processor_names)
         self.processor_options = dict(processor_options or {})
         self.extra_jvm_arguments = tuple(extra_jvm_arguments)
@@ -1105,6 +1130,7 @@ class PersistentJdtCompileSession:
                     )
             client: JdtWorkerClient | None = None
             try:
+                phase_start = time.monotonic()
                 if reuse_workspace:
                     if not self.private_project.is_dir():
                         raise JdtCompileError(
@@ -1118,9 +1144,13 @@ class PersistentJdtCompileSession:
                 else:
                     self.root.mkdir(parents=True, exist_ok=False, mode=0o700)
                     self._materialize_sources()
+                worker_start = time.monotonic()
+                self.startup_timings = {"workspace_ms": round((worker_start - phase_start) * 1000, 1)}
                 client = self._start_worker(reuse_workspace=reuse_workspace)
+                self.startup_timings["worker_start_ms"] = round((time.monotonic() - worker_start) * 1000, 1)
                 with self._state_lock:
                     self._client = client
+                self._processor_inputs.refresh()
                 self._lombok.refresh(client, self._source_map, force=True)
                 if reuse_workspace and not self.workspace_reopened:
                     raise JdtCompileError(
@@ -1153,7 +1183,7 @@ class PersistentJdtCompileSession:
                         touched_sources=tuple(self._source_map[source].relative_to(self.private_project).as_posix()
                                               for source in self._lombok.dirty) if reuse_workspace else (),
                     )
-                    self._lombok.built()
+                    self._lombok.built(client, self._source_map)
                 if self.test_source_roots or self.baseline_main_output is not None:
                     self._native_full_resource_manifest = (
                         self._native_resource_manifest()
@@ -1199,6 +1229,19 @@ class PersistentJdtCompileSession:
             )
         return classpath_file, processor_file, test_classpath_file
 
+    def test_location(self, file: Path, line: int) -> dict:
+        content = file.read_text(encoding=self.source_encoding)
+        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        level = "1.8" if self.source_level == 8 else str(self.source_level)
+        with self._operation_lock:
+            if self._client is None:
+                raise JdtCompileError("JDT_SESSION_NOT_READY", "Test location requires an active compiler.")
+            result = self._client.command(f"TEST_LOCATION\t{line}\t{level}\t{encoded}")
+        if not result.get("ok"):
+            raise JdtCompileError(result.get("error_code", "TEST_LOCATION_INVALID"),
+                                  result.get("message", "Could not parse the test source location."))
+        return result
+
     def compile_snippet(
         self, expression: str, declaring_type: str,
         local_types: Iterable[str] = (), local_names: Iterable[str] = (),
@@ -1239,6 +1282,8 @@ class PersistentJdtCompileSession:
                 )
             touched: list[str] = []
             config_changed = set(self._lombok.refresh(self._client, self._source_map))
+            config_changed.update(self._processor_inputs.changed_sources(self._source_map))
+            self._processor_inputs.dirty.update(self._lombok.generated_dirty)
             selected = {}
             index_changed = False
             for raw in dict.fromkeys((*source_files, *config_changed)):
@@ -1304,12 +1349,20 @@ class PersistentJdtCompileSession:
                            for source in self._lombok.dirty if source in self._source_map)
             touched = list(dict.fromkeys(touched))
             if touched:
+                if self._processor_inputs.dirty:
+                    payload = base64.b64encode("\n".join(sorted(self._processor_inputs.dirty)).encode()).decode()
+                    response = self._client.command("INVALIDATE_PROCESSORS\t" + payload)
+                    if response.get("ok") is not True:
+                        raise JdtCompileError("PROCESSOR_INVALIDATION_FAILED", response.get("message", "Processor invalidation failed."))
                 result = self._build(
                     "INCREMENTAL",
                     source_changes_pending=False,
                     touched_sources=tuple(touched),
                 )
-                self._lombok.built()
+                self._lombok.built(self._client, self._source_map)
+                if result.compile_ok:
+                    self._processor_inputs.built()
+                    self.save_source_index()
                 # Fast Test still overlays its baseline test resources. Runtime
                 # keeps resources outside bin, so its reload copies none.
                 if self.baseline_main_output is not None or self.baseline_test_output is not None:
@@ -1391,18 +1444,20 @@ class PersistentJdtCompileSession:
         """Find edits using saved size/mtime; do not reread unchanged sources."""
         observed: set[Path] = set()
         changed: set[Path] = set()
+        from .file_scan import scan_files
         for root in self.workspace_source_roots():
-            for path in root.rglob("*.java"):
+            for path, metadata in scan_files(root, ".java"):
                 if not self._source_included(path, root):
                     continue
-                source = path.resolve(strict=False)
+                source = path
                 observed.add(source)
-                if self._source_stamp(source) != self._source_stamps.get(source):
+                if (metadata.st_mtime_ns, metadata.st_size) != self._source_stamps.get(source):
                     changed.add(source)
         changed.update(set(self._source_map) - observed)
         with self._operation_lock:
             if self._client is not None:
                 changed.update(self._lombok.refresh(self._client, self._source_map))
+                changed.update(self._processor_inputs.changed_sources(self._source_map))
         result = tuple(sorted(changed, key=str))
         log_diagnostic(
             logger, logging.INFO,
@@ -1447,8 +1502,9 @@ class PersistentJdtCompileSession:
             "error_count": self._last_compile_error_count,
             "diagnostics": self._last_compile_diagnostics,
             "lombok_configuration": self._lombok.snapshot(),
+            "processor_inputs": self._processor_inputs.snapshot(),
         }), encoding="utf-8")
-        temporary.replace(path)
+        replace_workspace_file(temporary, path)
 
     def save_workspace(self) -> bool:
         with self._operation_lock:
@@ -1550,6 +1606,8 @@ class PersistentJdtCompileSession:
 
     def _synchronize_persisted_sources(self) -> None:
         index = self.root / "source-index.json"
+        if index.is_file():
+            self._processor_inputs.restore(json.loads(index.read_text(encoding="utf-8")).get("processor_inputs", {}))
         if self._lombok.enabled and index.is_file():
             self._lombok.restore(json.loads(index.read_text(encoding="utf-8")).get("lombok_configuration", {}))
         self._source_map.clear()
@@ -1574,6 +1632,7 @@ class PersistentJdtCompileSession:
         if index.is_file():
             saved = json.loads(index.read_text(encoding="utf-8"))
             self._lombok.restore(saved.get("lombok_configuration", {}))
+            self._processor_inputs.restore(saved.get("processor_inputs", {}))
             self._working_compile_state = saved.get("compile_state", "valid")
             self._last_compile_error_count = saved.get("error_count", 0)
             self._last_compile_diagnostics = tuple(saved.get("diagnostics", ()))

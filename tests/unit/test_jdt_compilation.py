@@ -113,6 +113,7 @@ def test_created_compiler_uses_exactly_the_identity_options_without_rescanning(p
     lease, _ = shared.open_compile_session(saved, **args)
     (lease.root / "workspace").mkdir(parents=True)
     lease.mark_initialized()
+    lease.release(clean=True)
     again, _ = shared.open_compile_session(saved, **args)
     assert again.reusable
     for actual in seen:
@@ -146,6 +147,23 @@ def test_shared_acceptance_saves_the_source_index_before_workspace_identity():
     workspace = SimpleNamespace(mark_initialized=lambda: events.append("identity"))
     shared.accept_compile_session(compiler, workspace)
     assert events == ["baseline", "source-index", "identity"]
+
+
+def test_constructor_failure_releases_workspace(plan, tmp_path, monkeypatch):
+    store = JdtWorkspaceStore(tmp_path / "cache")
+    roots = []
+    def fail(**kw):
+        roots.append(kw["root"])
+        raise ValueError("invalid compiler arguments")
+    monkeypatch.setattr(shared, "PersistentJdtCompileSession", fail)
+    args = dict(store=store, project_root=plan.project_root, module_root=plan.module_root,
+                candidate=SimpleNamespace(root=tmp_path / "candidate"),
+                worker_java=SimpleNamespace(home=tmp_path / "worker", major=21))
+    config = shared.launch_compilation_configuration(plan)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="invalid compiler arguments"):
+            shared.open_compile_session(config, **args)
+    assert roots[0] == roots[1], "failed constructor must not retain the slot lock"
 
 
 @pytest.mark.parametrize("reuse,changed,ok", [(False, False, True), (False, False, False),

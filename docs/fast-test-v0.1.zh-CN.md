@@ -3,6 +3,15 @@
 Fast Test不是`mvn test`或`gradle test`的包装。构建系统只负责通过Probe导出测试
 Build World；main/test编译由持久JDT workspace完成，测试由独立Runner JVM执行。
 
+## 多会话工作区占用（2026-11-10）
+
+同一项目可能被多个 MCP 进程同时使用。可变 JDT 工作区现在持有跨进程 OS 锁；
+另一会话占用时分配独立目录，不能删除或重新打开对方的 Eclipse 状态。
+锁文件位于工作区目录之外，重建目录不会破坏锁；进程退出后 OS 释放锁，后续会话仍可复用空闲缓存。
+同时按 Worker 的实际 `-data` 目录识别旧版或父进程已退出的 Worker，避免在升级期间删除活跃文件。
+Fast Test 与应用启动共用此实现，初始化失败时先关闭 Worker，再释放工作区。
+
+
 ## 开发编译配置策略
 
 - Maven main/test编译配置由Probe根据实际生命周期执行计划选择，而非固定读取
@@ -29,6 +38,33 @@ import及main/test和模块作用域。配置输入及有效值指纹随source-i
 外部文件的内容变化也不自动属于本机制。见兼容性跟进U15、U17—U19。
 
 ## 测试进程的运行配置
+
+### JDK 冲突诊断
+
+项目编译目标高于所选 JDK 时，仍保留明确配置并返回
+`FAST_COMPILE_JDK_INCOMPATIBLE`，不自动换 JDK 或降低编译目标。
+结果的 `jdk_compatibility` 列出 source/target/release、构建和运行 JDK 路径、
+选择来源及 Java/javac 主版本。`run` 返回前已发现冲突时直接给出明细；
+后台状态仍保持精简，可通过 `result` 读取。原始的修正建议不再被通用提示覆盖。
+
+例如项目要求 Java 21，而 IDEA Maven Runner / JAVA_HOME 为 17，可显式调用：
+
+```json
+{"project_path":"/path/to/project","tests":["example.ReadyTest"],"build_java_home":"/path/to/jdk-21","java_home":"/path/to/jdk-21"}
+```
+
+`build_java_home` 控制构建准备，`java_home` 控制测试 JVM。应用启动使用相同
+构建参数，`java_home` 控制应用 JVM；Probe 模型转换中的冲突也保留原错误码和
+明细，不再变成笼统的启动工作线程错误。Python 修复需重载 MCP 才进入现有会话。
+
+2026-11-09 本地验证：68 项相关单元测试通过；
+`tests/e2e/test_jdk_conflict_mcp.py` 通过真实 stdio MCP 和 JVM 验证 Java 21 / Maven
+Runner 17 冲突、显式 JDK 21 恢复、Fast Test 无改动复用及增量失败/恢复、HTTP
+应用启动、HotSwap、强制 restart，以及重开 MCP 后的持久化复用。项目配置不变。
+实际业务项目亦复现了 `idea_named_jdk` 选择 JDK 17 的新诊断；显式指定 JDK 21
+后原选定的 41 项测试通过。这些结果不代表业务应用启动或整个项目测试集通过。
+
+### 项目运行设置
 
 不需要新增MCP参数，直接沿用项目自己的配置：
 
@@ -91,7 +127,7 @@ Runner，未复现的策略返回`not_applied_test_settings`；这不代表并�
 或改写已经返回的响应。其他失败摘要提供可直接调用的 `next_action`。读取详情用
 `java_fast_test(action="result", test_run_id=...)`，不编译、不启动 Runner、不消费结果。
 活动任务尚未结束时返回当前观察；完成后返回已有诊断和失败详情。
-只复用当前 MCP 进程已有的活动/最近完成任务，不增加历史数据库或对话已读状态；
+当前 MCP 进程保留活动任务和最近 20 个已结束任务，重开会话后可使用此前导出的对比记录；
 已不保留的 ID 返回 `TEST_RUN_NOT_FOUND`，不会误读另一次测试。
 所有测试输出保留 `compiled_source_count`，不再默认输出完整编译文件清单。
 
@@ -257,9 +293,7 @@ Worker 请求一次 GC，再启动 Runner。正常返回编译错误也请求，
 或用`java_fast_test(action="cancel", test_run_id="...")`取消。断言失败仍是`ok=true, passed=false`；编译、Runner基础设施、
 超时等失败返回`ok=false`。
 
-同步等待到期不停止测试，Runner使用独立的内部300秒执行上限（Bootstrap上限不变）。
-下一步建议提示LLM自行评估等待间隔，可用sleep或PowerShell的Start-Sleep等待后查询，
-不固定建议秒数，也不生成终端命令。取消MCP等待本身不取消后台任务；要取消任务仍使用
+同步等待到期后，按返回的 `next_action` 用原任务 ID 调用 `java_status(action="wait")`。Runner 的执行上限可用 `execution_timeout` 指定，默认 300 秒。取消MCP等待本身不取消后台任务；要取消任务仍使用
 `java_fast_test(action="cancel")`并传入原test_run_id。MCP退出依然通过原有生命周期清理任务。
 
 状态继续由`java_status(action="status")`返回，不新增测试状态系统。新入口复用原Manager、
@@ -346,3 +380,9 @@ Maven 资源缓存按 Probe 导出的目录、includes/excludes 跟踪匹配文�
 
 2026-09-12 后续的名称/参数接入同时更新启动与 Test 缓存模型；旧缓存需要重新导出一次，
 避免复用之前未保存显式名称的模型。实现及真实结果见[Processor 配置](maven-processor-path.zh-CN.md)。
+
+## 本轮新增接口
+
+支持 discover、会话内最近 20 次 history、按原 ID rerun_failed；
+execution_timeout 独立于 MCP 等待 timeout。完整契约和示例见
+[功能增强说明](enhancements.zh-CN.md)。

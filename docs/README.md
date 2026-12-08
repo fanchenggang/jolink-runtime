@@ -5,6 +5,7 @@
 - [英文安装说明](../INSTALL.md) / [中文安装说明](../INSTALL.zh-CN.md)
 - [Agent Skill](../skills/jolink-java/SKILL.md)
 - [MCP 工具与调用语义](mcp-contract-v0.1.md)
+- [本轮功能增强与调用示例](enhancements.zh-CN.md)
 - [项目启动流程](project-launch-contract-v0.1.md)
 - [JDT-first 启动](jdt-first-launch.zh-CN.md)、[Maven 多模块](jdt-modules.zh-CN.md)、[Gradle 多模块](gradle-modules.zh-CN.md)
 - [编译感知 restart / HotSwap](project-restart.zh-CN.md)

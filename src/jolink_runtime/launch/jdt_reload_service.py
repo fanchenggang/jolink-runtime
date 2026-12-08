@@ -201,23 +201,13 @@ class JdtReloadService:
             })
 
         jdwp = runtime._connect()
-        definitions = {}
-        signatures = set()
-        names = set()
-        for relative in paths:
-            class_path, file = compiler.class_file(relative)
-            name = class_path.removesuffix(".class").replace("/", ".")
-            signature = "L" + name.replace(".", "/") + ";"
-            loaded = jdwp.classes_by_signature(signature)
-            if len(loaded) != 1:
-                return replace_process("CLASS_NOT_LOADED" if not loaded else "AMBIGUOUS_CLASS_LOADER")
-            definitions[loaded[0].reference_type_id] = file.read_bytes()
-            names.add(name)
-            signatures.add(signature)
         session.transition_reload(ReloadStage.APPLYING_HOTSWAP)
         started = time.monotonic()
         try:
-            jdwp.redefine_classes(definitions)
+            from .hotswap import apply_definitions
+            reason, names, signatures, deferred = apply_definitions(runtime, jdwp, compiler, prepared, paths)
+            if reason:
+                return replace_process(reason)
         except JDWPCommandRejected as error:
             timing["jdwp_error_code"] = error.code
             return replace_process("HOT_SWAP_REJECTED")
@@ -231,7 +221,7 @@ class JdtReloadService:
         # RedefineClasses has acknowledged the change. Keep that fact even if
         # subsequent local bookkeeping or breakpoint refresh fails.
         attempt.applied = True
-        attempt.apply_method = "hotswap"
+        attempt.apply_method = "hotswap" if names else "deferred_load"
         # These are observations of accepted definitions, not a full class digest.
         runtime._runtime_overlay_state = "active"
         runtime._runtime_overlay_sources.update(source_names)
@@ -244,7 +234,8 @@ class JdtReloadService:
         breakpoints = runtime._refresh_updated_breakpoints(jdwp, signatures)
         return RuntimeResult(ok=True, data={
             **timing, "apply_ms": apply_ms, "status": "reloaded", "applied": True,
-            "apply_method": "hotswap", "persistence": "jdt_workspace",
+            "apply_method": attempt.apply_method, "persistence": "jdt_workspace",
+            "deferred_classes": sorted(deferred),
             "restart_loses_update": False, "redefined_classes": sorted(names),
             "breakpoint_refresh_state": breakpoints["state"],
             "stale_breakpoint_ids": breakpoints["stale"],

@@ -88,7 +88,7 @@ async def mcp(tmp_path, env, label):
         "from pathlib import Path; import atexit; "
         f"Path.home=staticmethod(lambda:Path({str(home)!r})); "
         f"atexit.register(lambda:Path({str(exited)!r}).write_text('done')); "
-        "from jolink_runtime.transport.stdio import main; main()"
+        "from jolink_runtime.transport.stdio import serve; serve()"
     )
     parameters = StdioServerParameters(
         command=sys.executable, args=["-c", script], cwd=REPOSITORY_ROOT, env=env
@@ -159,6 +159,8 @@ def make_test_project(tmp_path, http_port=None):
         name="localRepository",
         value=str(Path.home() / ".m2/repository"),
     )
+    if user_settings := os.environ.get("JOLINK_TEST_MAVEN_SETTINGS"):
+        ET.SubElement(general, "option", name="userSettingsFile", value=user_settings)
     if http_port is not None:
         manager = ET.SubElement(settings, "component", name="RunManager")
         launch = ET.SubElement(

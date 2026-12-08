@@ -30,6 +30,9 @@ build cache, not the end-user installation flow.
 The product Worker runs with the managed Temurin 21 JDK; pass
 `--worker-java-home` to select an existing compatible build JDK. Probe and Runner
 artifacts retain Java 8 bytecode so they can run with the user's build/test JDK.
+Building the Runner also requires the compile-only JUnit 4.13.2 API. Both build scripts
+accept `--junit4-jar /path/to/junit-4.13.2.jar` and default to that artifact in
+`~/.m2/repository`. The test project supplies its own framework at runtime.
 The Worker build uses the frozen bundle closure in
 `jdt-worker/locks/eclipse-4.40-product.json`; it does not resolve new dependencies
 or upgrade JDT implicitly. Existing bundle caches and workspace locations are

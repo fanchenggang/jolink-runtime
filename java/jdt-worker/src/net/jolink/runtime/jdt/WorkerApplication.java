@@ -697,7 +697,16 @@ public final class WorkerApplication implements IApplication {
         return folder;
     }
 
+    private final Set<String> processorInvalidations = new LinkedHashSet<>();
+
     private boolean handle(String line) throws Exception {
+        if (line.startsWith("INVALIDATE_PROCESSORS\t")) {
+            String names = new String(Base64.getDecoder().decode(line.substring("INVALIDATE_PROCESSORS\t".length())), StandardCharsets.UTF_8);
+            if (modules != null) modules.invalidateProcessors(Arrays.asList(names.split("\n")));
+            else processorInvalidations.addAll(Arrays.asList(names.split("\n")));
+            emit("{\"ok\":true}");
+            return true;
+        }
         if (line.startsWith("LOMBOK_CONFIG\t")) {
             try {
                 Path mapping = Paths.get(new String(Base64.getDecoder().decode(
@@ -706,6 +715,16 @@ public final class WorkerApplication implements IApplication {
             } catch (Exception exception) {
                 exception.printStackTrace(System.err);
                 emitError("LOMBOK_CONFIGURATION_FAILED", exception.toString());
+            }
+            return true;
+        }
+        if (line.startsWith("TEST_LOCATION\t")) {
+            try {
+                String[] parts = line.split("\\t", 4);
+                String source = new String(Base64.getDecoder().decode(parts[3]), StandardCharsets.UTF_8);
+                emit(TestLocation.read(source, Integer.parseInt(parts[1]), parts[2]));
+            } catch (RuntimeException error) {
+                emitError("TEST_LOCATION_INVALID", error.toString());
             }
             return true;
         }
@@ -1038,6 +1057,11 @@ public final class WorkerApplication implements IApplication {
                     IFile file = project.getFile(name);
                     if (file.exists()) file.touch(buildMonitor);
                 }
+            }
+            if (!processorInvalidations.isEmpty()) {
+                project.build(IncrementalProjectBuilder.CLEAN_BUILD, buildMonitor);
+                buildKind = IncrementalProjectBuilder.FULL_BUILD;
+                processorInvalidations.clear();
             }
             project.build(buildKind, buildMonitor);
             if (buildMonitor.isCanceled()) throw new OperationCanceledException();

@@ -225,6 +225,8 @@ class JavaRuntime(Runtime):
         self._breakpoints: dict[str, dict[str, Any]] = {}
         self._exceptions: dict[int, dict[str, Any]] = {}
         self._armed_breakpoint_requests: dict[int, str] = {}
+        from .debug_control import DebugControl
+        self._debug_control = DebugControl(self)
         self._armed_exception_requests: dict[int, int] = {}
         self._exception_counter = 0
         self._jdwp: JDWPClient | None = None  # persistent debugger connection
@@ -1030,6 +1032,7 @@ class JavaRuntime(Runtime):
                 vm_args=list(jvm_plan.jvm_args),
                 log_file=log_file,
                 ready_port=request.ready_port,
+                **({"ready_http": request.ready_http} if request.ready_http else {}),
                 startup_wait_timeout_seconds=(
                     request.startup_wait_timeout_seconds
                 ),
@@ -1506,6 +1509,7 @@ class JavaRuntime(Runtime):
                 java_executable=(java_executable_path(action.java_home) if getattr(action, "java_home", None) else "java"),
                 log_file=log_file,
                 ready_port=action.ready_port,
+                **({"ready_http": action.ready_http} if getattr(action, "ready_http", None) else {}),
                 startup_wait_timeout_seconds=(
                     action.startup_wait_timeout_seconds
                 ),
@@ -2517,6 +2521,7 @@ class JavaRuntime(Runtime):
                     getattr(action, "build_system", "") or ""
                 ),
                 short_wait_seconds=0,
+                **({"timeout_seconds": action.execution_timeout} if hasattr(action, "execution_timeout") else {}),
             )
             return RuntimeResult(
                 ok=bool(payload.get("ok", True)),
@@ -2794,6 +2799,8 @@ class JavaRuntime(Runtime):
                 breakpoint_id = self._next_breakpoint_id()
                 self._breakpoints[breakpoint_id] = {
                     "breakpoint_id": breakpoint_id,
+                    "condition": getattr(action, "condition", None),
+                    "hit_count": getattr(action, "hit_count", 1),
                     "requested_class_pattern": action.class_pattern,
                     "include_proxy": action.include_proxy,
                     "include_generated": action.include_generated,
@@ -3452,6 +3459,9 @@ class JavaRuntime(Runtime):
             wait_label="breakpoint",
         )
 
+    def step(self, action, *, wait_control=None):
+        return self._debug_control.step(action, wait_control)
+
     def wait_event(
         self,
         action: RuntimeAction,
@@ -3506,6 +3516,7 @@ class JavaRuntime(Runtime):
                 ),
             })
 
+        self._debug_control.begin(action.timeout)
         jdwp: JDWPClient | None = None
         result: RuntimeResult | None = None
         disarm_error: RuntimeResult | None = None
@@ -3545,7 +3556,7 @@ class JavaRuntime(Runtime):
                     if promoted is not None:
                         result = promoted
                     else:
-                        deadline = time.monotonic() + max(action.timeout, 0.1)
+                        deadline = self._debug_control.deadline
                         while result is None:
                             if self._wait_cancelled(wait_control):
                                 result = self._cancelled_wait_result(
@@ -4348,7 +4359,7 @@ class JavaRuntime(Runtime):
                             wait_label=wait_label,
                         )
                     return self._cancelled_wait_result(wait_label, wait_control)
-                return result
+                return self._debug_control.filter_breakpoint(breakpoint_id, result, wait_control)
             exception_request_id = self._armed_exception_requests.get(request_id)
             if (
                 event_kind == EventKind.EXCEPTION
@@ -4780,6 +4791,7 @@ class JavaRuntime(Runtime):
             "class": breakpoint.get("class", ""),
             "matched_class": breakpoint.get("matched_class", breakpoint.get("class", "")),
             "source_file": breakpoint.get("source_file"),
+            **{key: breakpoint[key] for key in ("condition", "hit_count") if key in breakpoint},
             "is_proxy": breakpoint.get("is_proxy", False),
             "method": breakpoint.get("method", ""),
             "line": breakpoint.get("line", 0),

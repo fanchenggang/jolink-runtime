@@ -46,6 +46,7 @@ def _compiler_settings(task: dict) -> dict:
         "lombok_entries": lombok,
         "processor_names": list(profile.processor_names),
         "processor_options": profile.processor_options,
+        "generated_source_directory": task.get("generatedSourceOutputDirectory"),
     }
 
 

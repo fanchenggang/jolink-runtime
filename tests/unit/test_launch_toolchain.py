@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -152,6 +153,34 @@ def test_path_java_does_not_publish_a_guessed_java_home(
 
     assert "JAVA_HOME" not in environment
     assert environment["PATH"].split(os.pathsep)[0] == str(home / "bin")
+
+
+@pytest.mark.parametrize("private_jre", [False, True])
+def test_windows_javapath_uses_reported_home(tmp_path, monkeypatch, private_jre):
+    launcher = tmp_path / "Oracle" / "javapath" / "java.exe"
+    launcher.parent.mkdir(parents=True)
+    launcher.touch()
+    jdk = tmp_path / "JDK with spaces"
+    (jdk / "bin").mkdir(parents=True)
+    for name in ("java.exe", "javac.exe"):
+        (jdk / "bin" / name).touch()
+    reported = jdk / "jre" if private_jre else jdk
+    monkeypatch.delenv("JAVA_HOME", raising=False)
+    monkeypatch.setattr("jolink_runtime.launch.toolchain._IS_WINDOWS", True)
+    monkeypatch.setattr("jolink_runtime.launch.toolchain.shutil.which", lambda _: str(launcher))
+    resolver = JavaToolchainResolver()
+    shim, = resolver.candidates(preferences=IdeaBuildPreferences(), explicit_reference=None, for_build=True)
+
+    def probe(spec):
+        assert Path(spec.argv[0]) == launcher
+        assert "-XshowSettings:properties" in spec.argv
+        spec.output_capture.write_text(f"    java.home = {reported}\n", encoding="utf-8")
+        return SimpleNamespace(succeeded=True)
+
+    assert resolver.resolve_launcher(shim, tmp_path, lambda _: SimpleNamespace(succeeded=False)) is None
+    result = resolver.resolve_launcher(shim, tmp_path, probe)
+    assert result.home == jdk and result.has_runtime and result.has_compiler
+    assert resolver.maven_environment(result)["JAVA_HOME"] == str(jdk)
 
 
 def test_maven_candidates_prefer_idea_then_wrapper_then_environment(

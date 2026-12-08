@@ -437,12 +437,13 @@ PUBLIC_APPLICATION_ACTIONS = (
     "stop",
     "detach",
 )
-PUBLIC_FAST_TEST_ACTIONS = ("run", "cancel", "result")
-PUBLIC_STATUS_ACTIONS = ("processes", "status", "logs")
+PUBLIC_FAST_TEST_ACTIONS = ("run", "cancel", "result", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record")
+PUBLIC_STATUS_ACTIONS = ("processes", "status", "logs", "wait")
 PUBLIC_DEBUGGER_ACTIONS = (
     "breakpoint",
     "exception",
     "wait_event",
+    "step",
     "threads",
     "stack",
     "variables",
@@ -494,6 +495,11 @@ JAVA_APPLICATION_INPUT_SCHEMA = _schema_for_actions(
         "timeout",
     ),
 )
+JAVA_APPLICATION_INPUT_SCHEMA["properties"]["ready_http"] = {
+    "type": ["object", "null"], "additionalProperties": False,
+    "properties": {"url": {"type": "string"}, "expected_status": {"type": "integer", "minimum": 100, "maximum": 599, "default": 200}},
+    "required": ["url"], "description": "GET loopback HTTP readiness; no redirects. Restart inherits; null clears HTTP checking."
+}
 JAVA_APPLICATION_INPUT_SCHEMA["properties"].update(deepcopy(_MAVEN_ENVIRONMENT_PROPERTIES))
 JAVA_APPLICATION_INPUT_SCHEMA["properties"]["build_java_home"] = {
     "type": "string",
@@ -531,6 +537,12 @@ JAVA_FAST_TEST_INPUT_SCHEMA = _schema_for_actions(
     ("project_path", "tests", "source_files", "build_system", "java_home", "timeout", "test_run_id"),
 )
 JAVA_FAST_TEST_INPUT_SCHEMA["properties"].update({
+    "package_prefix": {"type": "string", "description": "For discover: package prefix, including subpackages."},
+    "class_name": {"type": "string", "description": "For discover: exact simple or fully qualified class name."},
+    "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "For result: discovery page offset."},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100, "description": "For result: discovery page size."},
+    "execution_timeout": {"type": "number", "minimum": 0.1, "maximum": 3600, "default": 300,
+                          "description": "Runner execution budget in seconds, shared across test groups; excludes compilation and is separate from the MCP reply timeout. Reruns inherit the original value unless overridden."},
     "java_home": {"type": "string", "description": "JDK home for running tests; overrides the project's test JVM. Omit to follow project settings. Also used for project preparation when build_java_home is omitted."},
     "build_java_home": {"type": "string", "minLength": 1, "description": "JDK home for Maven or Gradle project preparation. Omit to use java_home or project/environment settings."},
     **deepcopy(_MAVEN_ENVIRONMENT_PROPERTIES),
@@ -562,13 +574,34 @@ JAVA_FAST_TEST_INPUT_SCHEMA["properties"]["timeout"]["description"] = (
 )
 JAVA_FAST_TEST_INPUT_SCHEMA["properties"]["test_run_id"]["description"] = (
     "Test run ID returned by java_fast_test; required for action='cancel' or 'result'. "
-    "Results are retained for the active and most recently finished run in this MCP session."
+    "The active run and the last 20 completed runs are retained in this MCP session."
 )
-JAVA_FAST_TEST_INPUT_SCHEMA["allOf"] = [{
-    "if": {"properties": {"action": {"enum": ["cancel", "result"]}}, "required": ["action"]},
-    "then": {"required": ["test_run_id"]},
-    "else": {"required": ["project_path", "tests"]},
-}]
+_record_or_id = {"oneOf": [{"type": "string", "minLength": 1}, {
+    "type": "object", "required": ["version", "outcomes"], "properties": {
+        "version": {"const": 1}, "outcomes": {"type": "object", "additionalProperties": {
+            "enum": ["passed", "failed", "skipped"]}}}}]}
+JAVA_FAST_TEST_INPUT_SCHEMA["properties"].update({
+    "test_file": {"type": "string", "minLength": 1, "description": "Java test source path relative to project_path or absolute."},
+    "line": {"type": "integer", "minimum": 1, "description": "One-based source line inside a test method."},
+    "baseline": _record_or_id, "current": _record_or_id,
+    "groups": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": False,
+        "required": ["project_path", "tests"], "properties": {
+            "project_path": {"type": "string", "minLength": 1}, "tests": JAVA_FAST_TEST_INPUT_SCHEMA["properties"]["tests"]}}},
+})
+JAVA_FAST_TEST_INPUT_SCHEMA["allOf"] = [
+    {"if": {"properties": {"action": {"const": "run"}}}, "then": {"required": ["project_path"],
+        "oneOf": [{"required": ["tests"], "not": {"anyOf": [{"required": ["line"]}, {"required": ["test_file"]}]}},
+                  {"required": ["test_file", "line"], "not": {"required": ["tests"]}}]}},
+    {"if": {"required": ["action"], "properties": {"action": {"enum": ["result", "cancel", "rerun_failed", "comparison_record"]}}},
+     "then": {"required": ["test_run_id"]}},
+    {"if": {"required": ["action"], "properties": {"action": {"const": "discover"}}}, "then": {"required": ["project_path"]}},
+    {"if": {"required": ["action"], "properties": {"action": {"const": "compare"}}}, "then": {"required": ["baseline", "current"]}},
+    {"if": {"required": ["action"], "properties": {"action": {"const": "run_grouped"}}}, "then": {
+        "required": ["project_path"], "oneOf": [{"required": ["groups"]}, {"required": ["tests"]}]}},
+    {"if": {"anyOf": [{"required": ["test_file"]}, {"required": ["line"]}]},
+     "then": {"properties": {"action": {"const": "run"}}}},
+    {"if": {"required": ["groups"]}, "then": {"required": ["action"], "properties": {"action": {"const": "run_grouped"}}}},
+]
 JAVA_STATUS_INPUT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -595,6 +628,16 @@ JAVA_STATUS_INPUT_SCHEMA = {
 JAVA_STATUS_INPUT_SCHEMA["properties"]["tail"]["description"] = (
     "Lines from the selected application/build log tail. Returns truncation and scan metadata."
 )
+JAVA_STATUS_INPUT_SCHEMA["properties"].update({
+    "cursor": {"type": "string", "description": "Cursor returned by logs in this MCP session. Read only bytes appended since that snapshot."},
+    "test_run_id": {"type": "string"}, "attempt_id": {"type": "string"}, "reload_id": {"type": "string"},
+    "timeout": {"type": "number", "minimum": 0, "maximum": 30, "default": 30},
+})
+JAVA_STATUS_INPUT_SCHEMA["allOf"] = [{
+    "if": {"properties": {"action": {"const": "wait"}}, "required": ["action"]},
+    "then": {"oneOf": [{"required": [key], "not": {"anyOf": [{"required": [other]} for other in ("test_run_id", "attempt_id", "reload_id") if other != key]}}
+                       for key in ("test_run_id", "attempt_id", "reload_id")]},
+}]
 JAVA_DEBUGGER_INPUT_SCHEMA = _schema_for_actions(
     PUBLIC_DEBUGGER_ACTIONS,
     tuple(
@@ -622,7 +665,16 @@ JAVA_DEBUGGER_INPUT_SCHEMA = _schema_for_actions(
         }
     ),
 )
-JAVA_DEBUGGER_INPUT_SCHEMA["allOf"] = deepcopy(JAVA_RUNTIME_INPUT_SCHEMA["allOf"])
+JAVA_DEBUGGER_INPUT_SCHEMA["properties"].update({
+    "condition": {"type": "string", "minLength": 1, "description": "Breakpoint boolean expression in the event thread's top frame; method calls may change application state."},
+    "hit_count": {"type": "integer", "minimum": 1, "description": "Skip the first N-1 hits per wait, then check condition on every hit."},
+    "step_mode": {"type": "string", "enum": ["into", "over", "out"], "default": "over"},
+    "step_excludes": {"type": "array", "items": {"type": "string", "minLength": 1}, "default": []},
+})
+JAVA_DEBUGGER_INPUT_SCHEMA["allOf"] = deepcopy(JAVA_RUNTIME_INPUT_SCHEMA["allOf"]) + [{
+    "if": {"properties": {"action": {"const": "step"}, "wait_mode": {"enum": ["arm", "blocking"]}}, "required": ["action"]},
+    "then": {"required": ["suspension_id"]},
+}]
 
 JAVA_APPLICATION_DESCRIPTION = (
     "Launch, attach, restart, stop, or detach Java applications. "
@@ -634,20 +686,22 @@ JAVA_APPLICATION_DESCRIPTION = (
     "sources, incrementally compiles them, and prefers "
     "HotSwap (hotswap=true by default). Incompatible changes use the same compiled "
     "outputs to restart the JVM. Set hotswap=false for a real process restart and "
-    "application reinitialization. apply_method reports hotswap or restart; HotSwap "
+    "application reinitialization. apply_method reports hotswap, deferred_load, or restart; HotSwap "
     "does not refresh framework state or count as a JVM startup. "
     "previous_startup_ms reports the prior successful "
     "startup duration saved locally for this launch, or null if unavailable. "
     "It survives MCP restarts and excludes compilation. "
     "A pending restart returns reload_id; observe "
     "active_operation and last_reload using java_status. Direct JAR/classpath "
-    "launches restart their existing artifact without source compilation."
+    "launches restart their existing artifact without source compilation. "
+    "ready_http optionally requires a loopback GET status (default 200); restart inherits it, null clears it. "
+    "Deferred classes remain on disk until normal loading; verify actual application behavior."
 )
 JAVA_FAST_TEST_DESCRIPTION = (
     "Run selected Java tests in Maven or Gradle projects, incrementally compiling "
     "changed sources. Supports JUnit 4/5 and TestNG. No application "
     "launch is required, and an existing application is left running. "
-    "Provide project_path and tests (Class or Class#method); action defaults to run. "
+    "Provide project_path and either tests (Class or Class#method) or test_file and a one-based line. "
     "First-time preparation and compilation can take minutes; "
     "subsequent calls reuse unchanged results. "
     "Waits up to timeout (maximum 30 seconds); unfinished work returns its "
@@ -658,6 +712,10 @@ JAVA_FAST_TEST_DESCRIPTION = (
     "error diagnostics, failed-test details, and captured test stdout/stderr without rerunning tests. "
     "Result includes the last 50 lines of combined test output (up to 16 KiB), output_truncated, "
     "and local log_files paths. Read those files directly when more output is needed. "
+    "Use discover for target-module framework discovery (filters and pagination), history for the last 20 session records, "
+    "or rerun_failed with the original test_run_id after fixing source. Use run_grouped across modules. "
+    "Use compare for two run IDs or exported comparison_record objects. Dynamic factories are containers. "
+    "execution_timeout (0.1-3600 seconds, default 300) bounds Runner execution per module across its execution groups, independently of timeout. "
     "This is not the complete Maven/Gradle verification or packaging lifecycle."
 )
 JAVA_STATUS_DESCRIPTION = (
@@ -666,12 +724,16 @@ JAVA_STATUS_DESCRIPTION = (
     "Use logs with source=application (default) or source=build for log text. "
     "status omits build-log text and detailed launch/restart results. "
     "It includes only a Fast Test summary; "
-    "read test details with java_fast_test(action='result', test_run_id=...)."
+    "read test details with java_fast_test(action='result', test_run_id=...). "
+    "logs returns next_cursor; pass cursor for bounded appended content and inspect cursor_reset_reason. "
+    "wait takes exactly one test_run_id, attempt_id or reload_id and waits 0-30 seconds without resubmitting work or cancelling on timeout."
 )
 JAVA_DEBUGGER_DESCRIPTION = (
     "Observe executed paths and runtime state with breakpoints, exception "
     "events, stacks, and variables. Use evaluate for Java expressions in a "
     "suspended frame; method calls may change application state. "
+    "Breakpoints accept boolean condition and per-wait hit_count; errors retain suspension, false resumes and continues the original deadline. "
+    "step uses a valid suspension_id, step_mode=into/over/out, and explicit step_excludes. New steps invalidate old suspension IDs. "
     "Always resume or clean up every suspension."
 )
 

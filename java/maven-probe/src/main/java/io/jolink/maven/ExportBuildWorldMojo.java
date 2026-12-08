@@ -247,6 +247,8 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         stringList(out, "compileClasspathElements", classpath, true);
         field(out, "compilerConfiguration", compilerExecutions.main.configuration.toString(), true);
         field(out, "testCompilerConfiguration", compilerExecutions.test.configuration.toString(), true);
+        field(out, "generatedSourceOutputDirectory", generatedDirectory(compilerExecutions.main.configuration, false), true);
+        field(out, "testGeneratedSourceOutputDirectory", generatedDirectory(compilerExecutions.test.configuration, true), true);
         stringList(out, "compilerExecutionIds", compilerExecutions.main.ids, true);
         stringList(out, "testCompilerExecutionIds", compilerExecutions.test.ids, true);
         booleanField(out, "compilerConfigurationAmbiguous", compilerExecutions.main.ambiguous, true);
@@ -1111,6 +1113,16 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
             ? "" : value.getValue().trim();
     }
 
+    private String generatedDirectory(Xpp3Dom configuration, boolean test) {
+        Xpp3Dom configured = configuration.getChild(test ? "generatedTestSourcesDirectory" : "generatedSourcesDirectory");
+        String value = configured == null ? null : configured.getValue();
+        File directory = value == null || value.trim().isEmpty()
+                ? new File(project.getBuild().getDirectory(), test ? "generated-test-sources/test-annotations" : "generated-sources/annotations")
+                : new File(value);
+        if (!directory.isAbsolute()) directory = new File(project.getBasedir(), directory.getPath());
+        return directory.toPath().toAbsolutePath().normalize().toString();
+    }
+
     private static String implementationId() throws MojoExecutionException {
         try (InputStream stream = ExportBuildWorldMojo.class.getResourceAsStream(
             IMPLEMENTATION_ID_RESOURCE
@@ -1199,7 +1211,7 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         out.append(':').append(value);
     }
 
-    private static void quote(StringBuilder out, String value) {
+    static void quote(StringBuilder out, String value) {
         out.append('"');
         for (int index = 0; index < value.length(); index++) {
             char character = value.charAt(index);

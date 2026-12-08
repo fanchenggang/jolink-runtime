@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import locale
+import math
 import os
-import re
 import shlex
 import shutil
 import tempfile
@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
 
+from ..core.diagnostic_logging import redact_diagnostic_line
 from .contracts import BuildOperationSpec
 from .compiler_profile import (
     compiler_check_warnings,
@@ -36,10 +37,13 @@ from .maven_reactor import maven_build_root
 from .maven_module_world import load_module_worlds, combine_effective_poms, skipped_preparation_steps
 from .test_execution import run_test_executions
 from .test_output import TestOutputLog, read_test_output
+from .test_comparison import comparison_record
+from .test_selection import selection_hints
+from .test_history import RetainedTestRun, discovery_page
 from .maven_compile_scope import compiler_scope, compiler_parameters
 from .processor_path import processor_path, jdt_processor_paths, processor_settings
 from .idea_environment import IdeaEnvironmentImporter
-from .build_environment import apply_build_preferences, maven_local_repository
+from .build_environment import MissingBuildJdk, apply_build_preferences, maven_local_repository
 from .jdt_compile_session import (
     SUPPORTED_JAVA_LEVELS,
     JdtCompileError,
@@ -60,7 +64,10 @@ from .gradle_test_build_world import (
     create_gradle_test_build_world,
 )
 from .process_supervisor import AttemptToken, ProcessSupervisor
-from .toolchain import JavaToolchainCandidate, JavaToolchainResolver, MavenToolResolver
+from .toolchain import (
+    JavaToolchainCandidate, JavaToolchainResolver, MavenToolResolver,
+    probe_java_candidates, unavailable_java_context,
+)
 from .test_build_world import (
     GradleTestBuildWorldBootstrap,
     JavaTestBuildWorld,
@@ -70,12 +77,6 @@ from .test_build_world import (
 
 
 _DEFAULT_BOOTSTRAP_TIMEOUT_SECONDS = 900.0
-_BUILD_LOG_SECRET = re.compile(
-    r"(?i)(password|passwd|token|secret|authorization|cookie|credential|"
-    r"api[_-]?key|access[_-]?key|private[_-]?key)"
-)
-_BUILD_LOG_USERINFO = re.compile(r"(://)([^/@\s]+)@")
-_BUILD_LOG_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 def _redacted_build_log_tail(path: Path) -> list[str]:
@@ -90,14 +91,7 @@ def _redacted_build_log_tail(path: Path) -> list[str]:
         else locale.getpreferredencoding(False)
     )
     text = raw.decode(encoding, errors="replace")
-    result: list[str] = []
-    for line in text.splitlines()[-80:]:
-        clean = _BUILD_LOG_ANSI.sub("", line)
-        if _BUILD_LOG_SECRET.search(clean):
-            result.append("<redacted sensitive build log line>")
-        else:
-            result.append(_BUILD_LOG_USERINFO.sub(r"\1<redacted>@", clean))
-    return result
+    return [redact_diagnostic_line(line) for line in text.splitlines()[-80:]]
 
 
 class FastTestManagerError(RuntimeError):
@@ -177,6 +171,18 @@ class TestAttempt:
     cancel_requested: bool = False
     thread: threading.Thread | None = None
     done: threading.Event = field(default_factory=threading.Event)
+    rerun_of: str | None = None
+    comparison: dict | None = None
+    preparation: dict = field(default_factory=dict)
+    location: tuple[Path, int] | None = None
+    groups: tuple = ()
+    parent: TestAttempt | None = None
+    operation: str = "run"
+    package_prefix: str = ""
+    class_name: str = ""
+    discovered_tests: tuple[dict, ...] = ()
+    discovery_offset: int = 0
+    discovery_limit: int = 100
 
     def record_compilation(self, result) -> None:
         """Count all builds in this attempt, including workspace initialization."""
@@ -188,8 +194,29 @@ class TestAttempt:
         )))
         self.compiled_source_count = len(self.compiled_source_units)
 
+    def retry_arguments(self):
+        args = {"action": self.operation, "project_path": str(self.project_path)}
+        if self.operation == "discover":
+            args.update(class_name=self.class_name, package_prefix=self.package_prefix,
+                        offset=self.discovery_offset, limit=self.discovery_limit)
+        else:
+            if self.location:
+                args.update(test_file=str(self.location[0]), line=self.location[1])
+            elif self.groups:
+                args["groups"] = [{"project_path": str(module), "tests": list(tests)} for module, tests in self.groups]
+            else:
+                args["tests"] = list(self.tests)
+            if self.source_files:
+                args["source_files"] = [str(self.project_path / name) for name in self.source_files]
+        for name in ("build_system", "java_home", "build_java_home", "maven_home", "maven_settings"):
+            if value := getattr(self, name):
+                args[name] = value
+        if self.timeout_seconds != 300:
+            args["execution_timeout"] = self.timeout_seconds
+        return args
+
     def require_not_cancelled(self) -> None:
-        if self.cancel_requested:
+        if self.cancel_requested or (self.parent is not None and self.parent.cancel_requested):
             raise FastTestManagerError(
                 "TEST_CANCELLED",
                 "The Fast Test attempt was cancelled.",
@@ -203,12 +230,18 @@ class TestAttempt:
             "test_run_id": self.test_run_id,
             "project_path": str(self.project_path),
             "source_file_count": len(self.source_files),
-            "selected_test_count": len(self.tests),
+            "selected_test_count": sum(len(tests) for _, tests in self.groups) if self.groups else len(self.tests),
             "build_system": self.build_system or "auto",
             "bootstrap_timeout_seconds": self.bootstrap_timeout_seconds,
             "cancel_requested": self.cancel_requested,
             "runtime_unchanged": True,
+            "execution_timeout": self.timeout_seconds,
+            "operation": self.operation,
         }
+        if self.preparation:
+            payload["preparation"] = dict(self.preparation)
+        if self.rerun_of:
+            payload["rerun_of"] = self.rerun_of
         for name in (
             "total_ms",
             "bootstrap_ms",
@@ -235,7 +268,7 @@ class TestAttempt:
                     "test_execution_ids", "not_applied_test_settings",
                 }
             })
-            if payload.get("passed") is not True:
+            if payload.get("passed") is not True or self.operation == "discover":
                 payload["next_action"] = {
                     "tool": "java_fast_test",
                     "arguments": {"action": "result", "test_run_id": self.test_run_id},
@@ -243,9 +276,11 @@ class TestAttempt:
         return payload
 
     def run_response(self) -> dict[str, Any]:
-        """Return compiler diagnostics directly to the caller who ran the test."""
+        """Return compiler diagnostics and actionable JDK conflicts on run."""
         if (self.result is not None and self.result.get("ok") is False
-                and "diagnostics" in self.result):
+                and any(key in self.result for key in ("diagnostics", "jdk_compatibility", "retry_arguments", "selector_matches", "worker_exit"))):
+            return self.snapshot()
+        if self.result and ("groups" in self.result or "resolved_location" in self.result or "runnable_tests" in self.result):
             return self.snapshot()
         return self.summary()
 
@@ -255,6 +290,8 @@ class TestAttempt:
         payload.pop("next_action", None)
         if self.result is not None:
             payload.update(self.result)
+        if self.operation == "discover" and self.state == "completed":
+            payload.update(discovery_page(self.discovered_tests, self.discovery_offset, self.discovery_limit))
         return payload
 
 
@@ -277,6 +314,7 @@ class FastTestManager:
         self._initializing_compiler: PersistentJdtCompileSession | None = None
         self._active: TestAttempt | None = None
         self._last: TestAttempt | None = None
+        self._history: dict[str, RetainedTestRun] = {}
         self._generation = 0
         self._pending_roots: set[Path] = set()
         self._lock = threading.RLock()
@@ -299,9 +337,17 @@ class FastTestManager:
             _DEFAULT_BOOTSTRAP_TIMEOUT_SECONDS
         ),
         short_wait_seconds: float = 2.0,
+        rerun_of: str | None = None,
+        operation: str = "run",
+        location=None, groups=(),
+        package_prefix: str = "",
+        class_name: str = "",
+        discovery_offset: int = 0, discovery_limit: int = 100,
     ) -> dict[str, Any]:
         root = project_path.expanduser().resolve(strict=True)
-        timeout = min(max(float(timeout_seconds), 0.1), 600.0)
+        timeout = float(timeout_seconds)
+        if not math.isfinite(timeout) or not 0.1 <= timeout <= 3600:
+            raise FastTestManagerError("INVALID_ARGUMENT", "execution_timeout must be between 0.1 and 3600 seconds.")
         bootstrap_timeout = min(
             max(float(bootstrap_timeout_seconds), 120.0),
             3600.0,
@@ -340,6 +386,9 @@ class FastTestManager:
                 maven_home=maven_home,
                 maven_settings=maven_settings,
                 timeout_seconds=timeout,
+                rerun_of=rerun_of,
+                location=location, groups=groups, operation=operation, package_prefix=package_prefix, class_name=class_name,
+                discovery_offset=discovery_offset, discovery_limit=discovery_limit,
                 bootstrap_timeout_seconds=bootstrap_timeout,
             )
             thread = threading.Thread(
@@ -372,7 +421,7 @@ class FastTestManager:
             )
             return result
 
-    def result(self, test_run_id: str) -> dict[str, Any]:
+    def result(self, test_run_id: str, *, offset: int = 0, limit: int = 100) -> dict[str, Any]:
         """Read an existing active/latest attempt, without starting any work."""
         with self._lock:
             for attempt in (self._active, self._last):
@@ -381,13 +430,61 @@ class FastTestManager:
                     logs = attempt.output_logs
                     break
             else:
+                retained = self._history.get(test_run_id)
+                if retained is not None:
+                    return retained.result(offset, limit)
                 raise FastTestManagerError(
                     "TEST_RUN_NOT_FOUND",
                     "The requested Fast Test result is not retained in this MCP session.",
                     context={"test_run_id": test_run_id},
                 )
-        payload.update(read_test_output(logs))
+        payload.update(read_test_output(logs, completed=attempt.done.is_set()))
+        if attempt.operation == "discover" and attempt.done.is_set():
+            payload.update(discovery_page(attempt.discovered_tests, offset, limit))
         return payload
+
+    def comparison_record(self, run_id):
+        with self._lock:
+            record = self._history.get(run_id)
+            if record is None or record.comparison is None:
+                raise FastTestManagerError("TEST_COMPARISON_UNAVAILABLE",
+                    "A retained, completed test outcome is required.")
+            return record.comparison
+
+    def history(self, project_path: str = "") -> dict:
+        selected = Path(project_path).expanduser().resolve() if project_path else None
+        with self._lock:
+            records = [dict(record.summary) for record in reversed(list(self._history.values()))
+                       if selected is None or record.options["project_path"] == selected]
+        return {"ok": True, "runs": records, "retention_limit": 20}
+
+    def rerun_failed(self, test_run_id: str, *, execution_timeout=None) -> dict:
+        with self._lock:
+            if self._active is not None and self._active.test_run_id == test_run_id:
+                raise FastTestManagerError("TEST_NOT_FINISHED", "The original test run is still active.")
+            record = self._history.get(test_run_id)
+            if record is None:
+                raise FastTestManagerError("TEST_RUN_NOT_FOUND", "The test run is not retained in this MCP session.")
+            detail = record.detail
+            if detail.get("operation") == "discover" or detail.get("status") != "completed" or detail.get("ok") is not True:
+                raise FastTestManagerError("TEST_RERUN_UNAVAILABLE", "Only completed test outcomes can be rerun; fix compilation or infrastructure and run the original selection.")
+            groups = ()
+            selectors = detail.get("failed_selectors", [])
+            if detail.get("operation") == "run_grouped":
+                failing = [row for row in detail["groups"] if not row["passed"]]
+                if any(row.get("rerun_incomplete") or not row.get("failed_selectors") for row in failing):
+                    raise FastTestManagerError("TEST_RERUN_UNAVAILABLE", "Rerun the original module selection.")
+                groups = tuple((Path(row["module"]), row["failed_selectors"]) for row in failing)
+            if detail.get("rerun_incomplete"):
+                raise FastTestManagerError("TEST_RERUN_UNAVAILABLE", "The framework did not identify every failing test container; rerun the original explicit selection.")
+            if not selectors and not groups:
+                raise FastTestManagerError("TEST_NO_FAILURES", "The run has no retained failing test selectors.")
+            options = dict(record.options)
+            if execution_timeout is not None:
+                options["timeout_seconds"] = execution_timeout
+        return self.start(**options, source_files=(), tests=selectors,
+                          short_wait_seconds=0, rerun_of=test_run_id,
+                          **({"operation": "run_grouped", "groups": groups} if groups else {}))
 
     def cancel(self, test_run_id: str) -> dict[str, Any]:
         with self._lock:
@@ -426,6 +523,42 @@ class FastTestManager:
         }
 
     def _run_attempt(self, attempt: TestAttempt) -> None:
+        try:
+            if attempt.operation == "run_grouped":
+                from .test_groups import run_grouped
+                run_grouped(self, attempt)
+            else:
+                self._execute_attempt(attempt)
+        except Exception as error:
+            attempt.state = "failed"
+            attempt.result = {"ok": False, "passed": False, "error": str(error),
+                              "error_code": getattr(error, "error_code", "FAST_TEST_FAILED")}
+        finally:
+            if attempt.cancel_requested:
+                attempt.comparison = None
+                attempt.state = "cancelled"
+                attempt.result = {
+                    "ok": False,
+                    "passed": False,
+                    "error_code": "TEST_CANCELLED",
+                    "error": "Fast Test was cancelled by the caller.",
+                    "suggested_next_step": "Start another explicit test when ready.",
+                }
+            attempt.finished_at = time.time()
+            attempt.total_ms = round(
+                (time.monotonic() - attempt.started_monotonic) * 1000, 1
+            )
+            self._supervisor.release_owner(attempt.owner)
+            with self._lock:
+                self._history[attempt.test_run_id] = RetainedTestRun.capture(attempt)
+                while len(self._history) > 20:
+                    self._history.pop(next(iter(self._history)))
+                if self._active is attempt:
+                    self._last = attempt
+                    self._active = None
+                attempt.done.set()
+
+    def _execute_attempt(self, attempt: TestAttempt) -> None:
         try:
             with self._operation_lock:
                 attempt.require_not_cancelled()
@@ -502,6 +635,20 @@ class FastTestManager:
                     return
                 attempt.require_not_cancelled()
                 attempt.state = "running"
+                if attempt.operation == "discover":
+                    root = project.compiler.test_output_directory
+                    candidates = [path.relative_to(root).as_posix().removesuffix(".class").replace("/", ".")
+                                  for path in root.rglob("*.class") if path.name not in {"package-info.class", "module-info.class"}]
+                    attempt.tests = tuple(sorted(name for name in candidates
+                        if (not attempt.package_prefix or name.startswith(attempt.package_prefix.rstrip(".") + "."))
+                        and (not attempt.class_name or name == attempt.class_name or name.rsplit(".", 1)[-1] == attempt.class_name)))
+                    if not attempt.tests:
+                        attempt.state = "completed"
+                        attempt.result = {"ok": True}
+                        return
+                if attempt.location:
+                    from .test_location import resolve_test_location
+                    resolve_test_location(project, attempt, self._runner)
                 test_attempt = (
                     project.session_root
                     / f"test-attempt-{attempt.test_run_id}"
@@ -524,6 +671,11 @@ class FastTestManager:
                 )
                 attempt.require_not_cancelled()
                 attempt.state = "completed"
+                if attempt.operation == "discover":
+                    attempt.discovered_tests = tuple({**item, "module_path": str(project.module_root)}
+                                                     for item in sorted(result.discovered_tests, key=lambda item: item["selector"]))
+                    attempt.result = {"ok": True}
+                    return
                 attempt.result = {
                     "ok": True,
                     "passed": result.passed,
@@ -537,6 +689,9 @@ class FastTestManager:
                     "test_ms": result.duration_ms,
                     "failed_tests": list(result.failures),
                     "failed_tests_truncated": result.failures_truncated,
+                    "failed_selectors": list(result.failed_selectors),
+                    "rerun_expanded_selectors": list(result.rerun_expanded_selectors),
+                    "rerun_incomplete": result.rerun_incomplete,
                     "source_changes_pending": False,
                     "build_world_changes_pending": False,
                     "suggested_next_step": (
@@ -547,6 +702,15 @@ class FastTestManager:
                         "sources before Runtime verification if needed."
                     ),
                 }
+                attempt.comparison = comparison_record(attempt, project, result)
+                if attempt.location:
+                    file, line = attempt.location
+                    selector, = attempt.tests
+                    class_name, _, method_name = selector.partition("#")
+                    attempt.result["resolved_location"] = {
+                        "file": str(file), "line": line, "module": str(project.module_root),
+                        "class_name": class_name, "method_name": method_name, "selector": selector,
+                    }
                 provenance = getattr(
                     project, "runner_support_provenance", {}
                 )
@@ -595,6 +759,17 @@ class FastTestManager:
                 **dict(getattr(error, "context", {}) or {}),
                 "suggested_next_step": self._error_next_step(error),
             }
+            if (attempt.result["error_code"] == "TEST_RUNNER_FAILED" and self._project is not None
+                    and attempt.result.get("error_type") in {"java.lang.ClassNotFoundException",
+                        "org.junit.platform.launcher.core.DiscoveryIssueException", "org.testng.TestNGException"}
+                    and any("." not in value.partition("#")[0] for value in attempt.tests)):
+                hints = selection_hints({str(self._project.module_root): self._project.compiler.test_source_roots},
+                                        attempt.retry_arguments())
+                if any(hints["selector_matches"].values()):
+                    attempt.result.update(hints)
+                    attempt.result["suggested_next_step"] = "Inspect the Runner error and selector_matches. Use the qualified selectors for a class lookup failure."
+            if attempt.result["error_code"] == "FAST_COMPILE_JDK_INCOMPATIBLE":
+                attempt.result["retry_arguments"] = attempt.retry_arguments()
             if self._project is not None and not self._project.compiler.ready:
                 self._drop_project()
             self._cleanup_pending_roots()
@@ -612,26 +787,6 @@ class FastTestManager:
             }
             self._drop_project()
             self._cleanup_pending_roots()
-        finally:
-            if attempt.cancel_requested:
-                attempt.state = "cancelled"
-                attempt.result = {
-                    "ok": False,
-                    "passed": False,
-                    "error_code": "TEST_CANCELLED",
-                    "error": "Fast Test was cancelled by the caller.",
-                    "suggested_next_step": "Start another explicit test when ready.",
-                }
-            attempt.finished_at = time.time()
-            attempt.total_ms = round(
-                (time.monotonic() - attempt.started_monotonic) * 1000, 1
-            )
-            attempt.done.set()
-            self._supervisor.release_owner(attempt.owner)
-            with self._lock:
-                if self._active is attempt:
-                    self._last = attempt
-                    self._active = None
 
     def _ensure_project(self, attempt: TestAttempt) -> _FastTestProject:
         provider = self._select_bootstrap(attempt)
@@ -639,7 +794,7 @@ class FastTestManager:
             gradle_build_root(attempt.project_path) or attempt.project_path
             if provider.kind == "gradle" else attempt.project_path
         )
-        preferences = self._preferences(attempt, preferences_root).cache_values()
+        preferences = self._preferences(attempt, preferences_root, provider.kind).cache_values()
         project = self._project
         if (
             project is not None
@@ -652,18 +807,21 @@ class FastTestManager:
                 build_preferences=preferences,
             )
         ):
+            attempt.preparation["model"] = "memory"
             return project
         self._drop_project()
         attempt.state = "bootstrapping"
-        cached = self._cache.load(attempt.project_path, provider.kind, build_preferences=preferences)
+        cached = self._cache.load(attempt.project_path, provider.kind, build_preferences=preferences, include_snapshot=True)
         if cached is not None:
-            world, build_jdk = cached
+            world, build_jdk, snapshot = cached
             if self._test_selection_in_module(world.test_source_roots, attempt.tests):
+                attempt.preparation["model"] = "disk"
                 project = self._start_build_world(
-                    attempt=attempt, world=world, build_jdk=build_jdk
+                    attempt=attempt, world=world, build_jdk=build_jdk, saved_snapshot=snapshot
                 )
                 self._project = project
                 return project
+        attempt.preparation.update(model="probe", reason=("selection_outside_cached_module" if cached else self._cache.last_miss_reason))
         project = provider.bootstrap(self, attempt)
         self._project = project
         return project
@@ -752,6 +910,7 @@ class FastTestManager:
         )
         effective_pom = bootstrap / "effective-pom.xml"
         try:
+            probe_started = time.monotonic()
             snapshot = self._run_maven_probe_bootstrap(
                 attempt=attempt,
                 probe=probe,
@@ -768,6 +927,7 @@ class FastTestManager:
         finally:
             prepared_probe.settings_file.unlink(missing_ok=True)
         attempt.require_not_cancelled()
+        attempt.preparation["probe_ms"] = round((time.monotonic() - probe_started) * 1000, 1)
         native = snapshot["project"]
         directory = Path(native["baseDirectory"])
         module = MavenModule(
@@ -804,7 +964,7 @@ class FastTestManager:
         bootstrap.mkdir(mode=0o700)
         log = bootstrap / "gradle-test-bootstrap.log"
         project = gradle_build_root(attempt.project_path) or attempt.project_path
-        preferences = self._preferences(attempt, project)
+        preferences = self._preferences(attempt, project, "gradle")
         build_jdk = self._select_build_jdk(
             preferences, project, log, attempt
         )
@@ -825,6 +985,7 @@ class FastTestManager:
         offline = any(value in {"-o", "--offline"} for value in gradle_args)
         prepared = probe.prepare(bootstrap)
         try:
+            probe_started = time.monotonic()
             operation = self._supervisor.run(
                 BuildOperationSpec(
                     argv=probe.command(
@@ -872,6 +1033,7 @@ class FastTestManager:
                     },
                 )
             model = probe.load_model(prepared)
+            attempt.preparation["probe_ms"] = round((time.monotonic() - probe_started) * 1000, 1)
         finally:
             probe.cleanup(prepared)
         configuration_inputs = gradle_configuration_inputs(project)
@@ -976,9 +1138,11 @@ class FastTestManager:
                 selection = prepared_probe.output_directory / "selection-error.txt"
                 if selection.is_file():
                     code, *candidates = selection.read_text(encoding="utf-8").splitlines()
+                    roots = json.loads((prepared_probe.output_directory / "selection-roots.json").read_text(encoding="utf-8"))
+                    hints = selection_hints(roots, attempt.retry_arguments())
                     raise FastTestManagerError(code,
                         "Select test classes from one Maven module, or specify its project_path.",
-                        context={"candidate_modules": candidates})
+                        context={"candidate_modules": candidates, **hints})
                 raise FastTestManagerError(
                     "FAST_TEST_BOOTSTRAP_FAILED",
                     "The Maven Test Build World Probe failed.",
@@ -1157,6 +1321,8 @@ class FastTestManager:
             for value in unsupported_test_compiler
             if value not in {
                 "testCompile.parameters", "testParameters", "testCompile.proc",
+                "testCompile.generatedSourcesDirectory", "testCompile.generatedTestSourcesDirectory",
+                "generatedSourcesDirectory", "generatedTestSourcesDirectory",
                 "testCompile.annotationProcessorPaths",
                 "testCompile.annotationProcessorPathsUseDepMgmt",
                 "testCompile.annotationProcessors",
@@ -1296,13 +1462,15 @@ class FastTestManager:
         attempt: TestAttempt,
         world: JavaTestBuildWorld,
         build_jdk: JavaToolchainCandidate,
+        saved_snapshot: dict | None = None,
     ) -> _FastTestProject:
         attempt.require_not_cancelled()
         if world.configuration_stamps is None:
             world = replace(world, configuration_stamps=self._cache.input_snapshot(world))
         if not world.compilation_configuration:
             world = replace(world, compilation_configuration=test_compilation_configuration(world))
-        configuration_snapshot = self._cache.model_snapshot(world)
+            saved_snapshot = None
+        configuration_snapshot = saved_snapshot if saved_snapshot is not None else self._cache.model_snapshot(world)
         from .runtime_preparation import prepared_runtime
 
         candidate, worker_java = prepared_runtime(
@@ -1315,20 +1483,26 @@ class FastTestManager:
             project_root=world.project_root, module_root=world.module_root,
             candidate=candidate, worker_java=worker_java, resource_modules=world.modules,
         )
-        return self._run_compiler_initialization_transaction(
-            attempt=attempt,
-            compiler=compiler,
-            finish=lambda full: self._finish_build_world(
+        try:
+            return self._run_compiler_initialization_transaction(
                 attempt=attempt,
-                full=full,
                 compiler=compiler,
-                world=world,
-                build_jdk=build_jdk,
-                workspace=workspace,
-                configuration_snapshot=configuration_snapshot,
-            ),
-            reuse_workspace=workspace.reusable,
-        )
+                finish=lambda full: self._finish_build_world(
+                    attempt=attempt,
+                    full=full,
+                    compiler=compiler,
+                    world=world,
+                    build_jdk=build_jdk,
+                    workspace=workspace,
+                    configuration_snapshot=configuration_snapshot,
+                    save_model=saved_snapshot is None,
+                ),
+                reuse_workspace=workspace.reusable,
+            )
+        except BaseException:
+            # The initialization transaction already closes its Worker.
+            workspace.release(clean=False)
+            raise
 
     def _run_compiler_initialization_transaction(
         self,
@@ -1343,6 +1517,10 @@ class FastTestManager:
             self._initializing_compiler = compiler
         try:
             full = initialize_compile_session(compiler, reuse_workspace=reuse_workspace)
+            attempt.preparation.update(workspace="reopened" if reuse_workspace else "new",
+                                       **getattr(compiler, "startup_timings", {}))
+            if full.actual_build_kind is not None:
+                attempt.preparation["initial_compile_ms"] = full.elapsed_ms
             attempt.record_compilation(full)
             project = finish(full)
             with self._lock:
@@ -1372,6 +1550,7 @@ class FastTestManager:
         build_jdk: JavaToolchainCandidate,
         workspace: Any,
         configuration_snapshot: dict[str, Any],
+        save_model: bool = True,
     ) -> _FastTestProject:
         attempt.require_not_cancelled()
         if not full.compile_ok:
@@ -1385,7 +1564,8 @@ class FastTestManager:
                 },
             )
         accept_compile_session(compiler, workspace)
-        self._cache.save(world, build_jdk, configuration_snapshot=configuration_snapshot)
+        if save_model:
+            self._cache.save(world, build_jdk, configuration_snapshot=configuration_snapshot)
         attempt.require_not_cancelled()
         return _FastTestProject(
             build_system=world.build_system,
@@ -1440,75 +1620,38 @@ class FastTestManager:
         log: Path,
         attempt: TestAttempt,
     ) -> JavaToolchainCandidate:
-        for candidate in self._java.candidates(
-            preferences=preferences,
-            explicit_reference=None,
-            for_build=True,
-        ):
-            if not candidate.has_runtime or not candidate.has_compiler:
-                continue
-            offset = log.stat().st_size if log.is_file() else 0
-            result = self._supervisor.run(
-                self._java.probe_spec(
-                    candidate,
-                    cwd=cwd,
-                    output_capture=log,
-                    operation_name="fast_test_java_probe",
-                ),
-                owner=attempt.owner,
-            )
-            if not result.succeeded:
-                continue
-            compiler_offset = log.stat().st_size if log.is_file() else 0
-            compiler_result = self._supervisor.run(
-                self._java.compiler_probe_spec(
-                    candidate,
-                    cwd=cwd,
-                    output_capture=log,
-                    operation_name="fast_test_javac_probe",
-                ),
-                owner=attempt.owner,
-            )
-            if not compiler_result.succeeded:
-                continue
-            java_output = self._read_log_segment(log, offset, compiler_offset)
-            compiler_output = self._read_log_segment(
-                log,
-                compiler_offset,
-                log.stat().st_size if log.is_file() else compiler_offset,
-            )
-            java_major = (
-                JavaToolchainCandidate.parse_major_version_output(java_output)
-                or candidate.major_version
-            )
-            compiler_major = (
-                JavaToolchainCandidate.parse_compiler_major_version_output(
-                    compiler_output
-                )
-                or candidate.compiler_major_version
-            )
-            if (
-                java_major is not None
-                and compiler_major is not None
-                and java_major >= 8
-                and compiler_major >= 8
-            ):
-                return replace(
-                    candidate,
-                    detected_major_version=java_major,
-                    detected_compiler_major_version=compiler_major,
-                )
+        candidates = self._java.candidates(preferences=preferences, explicit_reference=None, for_build=True)
+        selected, rejected = probe_java_candidates(
+            self._java, candidates, cwd=cwd, log=log,
+            run_operation=lambda spec: self._supervisor.run(spec, owner=attempt.owner),
+            for_build=True, operation_prefix="fast_test", minimum_version=8,
+        )
+        if selected is not None:
+            return selected
+        reference = preferences.maven_runner_jdk_name or preferences.project_jdk_name
+        option = "build_java_home" if attempt.build_java_home else ("java_home" if attempt.java_home else None)
+        details = unavailable_java_context(rejected, reference, explicit_option=option)
         raise FastTestManagerError(
             "FAST_TEST_BUILD_JDK_UNAVAILABLE",
-            "Fast Test requires a usable project build JDK.",
+            "Fast Test requires a project JDK with working java and javac executables.",
+            context={**details, "jdk_argument": option or "build_java_home",
+                     "retry_arguments": attempt.retry_arguments()},
         )
 
-    def _preferences(self, attempt, project):
-        return apply_build_preferences(
-            self._idea.import_preferences(project),
-            build_java_home=attempt.build_java_home or attempt.java_home, maven_home=attempt.maven_home,
-            maven_settings=attempt.maven_settings,
-        )
+    def _preferences(self, attempt, project, build_system="maven"):
+        try:
+            return apply_build_preferences(
+                self._idea.import_for_build(project, build_system),
+                build_java_home=attempt.build_java_home or attempt.java_home, maven_home=attempt.maven_home,
+                maven_settings=attempt.maven_settings,
+            )
+        except MissingBuildJdk as error:
+            source = "build_java_home" if attempt.build_java_home else "java_home"
+            raise FastTestManagerError(
+                "FAST_TEST_BUILD_JDK_UNAVAILABLE", str(error),
+                context={**error.details(source), "jdk_argument": source,
+                         "retry_arguments": attempt.retry_arguments()},
+            ) from error
 
     def _unshared_test_compiler_configuration(
         self,
@@ -1678,17 +1821,6 @@ class FastTestManager:
                 },
             )
         return remaining, worker_min_heap_mb, worker_max_heap_mb
-
-    @staticmethod
-    def _read_log_segment(path: Path, start: int, end: int) -> str:
-        try:
-            with path.open("rb") as stream:
-                stream.seek(max(0, start))
-                return stream.read(max(0, end - start)).decode(
-                    "utf-8", errors="replace"
-                )
-        except OSError:
-            return ""
 
     @staticmethod
     def _select_target_java(
@@ -1894,7 +2026,15 @@ class FastTestManager:
 
     @staticmethod
     def _error_next_step(error: BaseException) -> str:
+        suggested = getattr(error, "suggested_next_step", None)
+        if suggested:
+            return suggested
         code = str(getattr(error, "error_code", ""))
+        if code == "FAST_TEST_BUILD_JDK_UNAVAILABLE":
+            argument = error.context["jdk_argument"]
+            return f"Set {argument} in retry_arguments to the project JDK containing java and javac, then resubmit."
+        if code == "FAST_TEST_MODULE_AMBIGUOUS":
+            return "Use retry_arguments when present. For ambiguous matches select one module and its fully qualified tests per run."
         if code == "UNDECLARED_SOURCE_CHANGES":
             return "Retry test and include every edited main/test Java source_file."
         if code in {"TEST_TIMEOUT", "TEST_OUTPUT_LIMIT_EXCEEDED"}:

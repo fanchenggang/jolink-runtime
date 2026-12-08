@@ -7,6 +7,7 @@ import logging
 import os
 import platform
 import shutil
+import sysconfig
 import tarfile
 import threading
 import uuid
@@ -35,8 +36,15 @@ def managed_worker_java_home() -> Path:
         return Path(override).expanduser().resolve()
     lock = json.loads(Path(__file__).with_name("worker-runtime.json").read_text())
     system = platform.system()
+    machine = platform.machine()
+    if system == "Windows" and not machine:
+        # WMI and PROCESSOR_* can both be unavailable in an MCP host. The
+        # interpreter's build platform still identifies a runnable Windows JDK.
+        machine = {"win-amd64": "AMD64", "win-arm64": "ARM64", "win32": "x86"}.get(
+            sysconfig.get_platform(), ""
+        )
     arch = {"AMD64": "x86_64", "aarch64": "arm64", "ARM64": "arm64"}.get(
-        platform.machine(), platform.machine()
+        machine, machine
     )
     key = f"{system}-{arch}"
     distribution = lock["distributions"].get(key)

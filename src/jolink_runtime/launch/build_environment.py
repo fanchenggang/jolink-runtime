@@ -9,13 +9,28 @@ from pathlib import Path
 from .maven_probe import MavenProbeError
 
 
+class MissingBuildJdk(FileNotFoundError):
+    def __init__(self, home):
+        super().__init__(f"The configured build JDK directory does not exist: {home}")
+        self.home = str(home)
+
+    def details(self, source):
+        return {"configured_reference": self.home, "jdk_candidates": [
+            {"home": self.home, "source": source, "reason": "home_not_found"}
+        ]}
+
+
 def apply_build_preferences(preferences, *, build_java_home=None, maven_home=None, maven_settings=None):
     changes = {}
     for value, field in ((maven_home, "custom_maven_home"), (maven_settings, "user_settings_file")):
         if value:
             changes[field] = Path(value).expanduser().resolve(strict=True)
     if build_java_home:
-        changes["maven_runner_jdk_name"] = str(Path(build_java_home).expanduser().resolve(strict=True))
+        home = Path(build_java_home).expanduser()
+        try:
+            changes["maven_runner_jdk_name"] = str(home.resolve(strict=True))
+        except FileNotFoundError as error:
+            raise MissingBuildJdk(home.absolute()) from error
     return replace(preferences, **changes)
 
 

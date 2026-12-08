@@ -212,6 +212,10 @@ def test_unknown_tool_name_is_not_guessed():
 @pytest.mark.parametrize("action", ["result", "cancel"])
 @pytest.mark.parametrize("field", sorted(set(JAVA_FAST_TEST_INPUT_SCHEMA["properties"]) - {"action", "test_run_id"}))
 def test_control_actions_ignore_every_run_only_field_before_type_validation(action, field):
+    if action == "result" and field in {"offset", "limit"}:
+        response = call(RuntimeMCPBoundary(Dispatcher()), "java_fast_test", {"action": action, "test_run_id": "kept", field: {}})
+        assert response.isError and response.structuredContent["error_code"] == "INVALID_ARGUMENT"
+        return
     dispatcher = Dispatcher()
     request = {"action": action, "test_run_id": "kept", field: {"private": "do-not-echo"}}
     original = deepcopy(request)

@@ -6,9 +6,11 @@ import os
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+from .maven_reactor import maven_build_root
 
 
 _MAX_XML_BYTES = 2 * 1024 * 1024
@@ -95,6 +97,27 @@ class IdeaEnvironmentImporter:
             else self._default_idea_config_roots()
         )
 
+    def import_for_build(self, project: Path, build_system: str) -> IdeaBuildPreferences:
+        """Honor module-local JDK selection before consulting its Maven reactor."""
+        preferences = self.import_preferences(project)
+        if build_system != "maven" or preferences.project_jdk_name:
+            return preferences
+        root = maven_build_root(project)
+        if root == project:
+            return preferences
+        warnings = list(preferences.warnings)
+        misc = self._read_project_xml(root, root / ".idea/misc.xml", warnings)
+        runner = preferences.maven_runner_jdk_name
+        if runner is None:
+            workspace = self._read_project_xml(root, root / ".idea/workspace.xml", warnings)
+            runner = self._maven_runner_jdk(workspace)
+        return replace(
+            preferences,
+            project_jdk_name=self._project_jdk(misc),
+            maven_runner_jdk_name=runner,
+            warnings=tuple(warnings),
+        )
+
     def import_preferences(
         self,
         project_path: str | os.PathLike[str],
@@ -147,22 +170,6 @@ class IdeaEnvironmentImporter:
             "localRepository",
         )
 
-        project_jdk_name = None
-        if misc is not None:
-            manager = next(
-                (
-                    element
-                    for element in misc.iter("component")
-                    if element.get("name") == "ProjectRootManager"
-                ),
-                None,
-            )
-            if manager is not None:
-                project_jdk_name = (
-                    str(manager.get("project-jdk-name", "")).strip()
-                    or None
-                )
-
         maven_runner_jdk_name = self._maven_runner_jdk(workspace)
         active_profiles = self._active_profiles(workspace, misc)
         jdk_homes = self._read_jdk_tables(warnings)
@@ -170,12 +177,20 @@ class IdeaEnvironmentImporter:
             custom_maven_home=custom_maven_home,
             user_settings_file=settings,
             local_repository=local_repository,
-            project_jdk_name=project_jdk_name,
+            project_jdk_name=self._project_jdk(misc),
             maven_runner_jdk_name=maven_runner_jdk_name,
             active_profiles=active_profiles,
             warnings=tuple(warnings),
             jdk_homes_by_name=jdk_homes,
         )
+
+    @staticmethod
+    def _project_jdk(misc: ET.Element | None) -> str | None:
+        if misc is not None:
+            for component in misc.iter("component"):
+                if component.get("name") == "ProjectRootManager":
+                    return component.get("project-jdk-name", "").strip() or None
+        return None
 
     @staticmethod
     def _available_idea_path(

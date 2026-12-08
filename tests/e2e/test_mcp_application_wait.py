@@ -109,7 +109,7 @@ public class ReadyTest {
                 elapsed = time.monotonic() - began
                 assert 29 <= elapsed < 35, (elapsed, pending)
                 assert pending["status"] == "running", pending
-                assert "sleep" in pending["suggested_next_step"]
+                assert pending["next_action"]["arguments"]["action"] == "wait"
                 with anyio.fail_after(15):
                     while True:
                         final = (await status())["fast_test"]
@@ -240,7 +240,7 @@ def test_direct_launch_readiness_and_stop_while_waiting(tmp_path):
                 pending = await call(launch(5000, 0.1))
                 assert (
                     pending["startup_state"] == "starting"
-                    and "sleep" in pending["suggested_next_step"]
+                    and "status" in pending["suggested_next_step"]
                 ), pending
                 with anyio.fail_after(8):
                     while True:
@@ -352,8 +352,8 @@ def test_project_launch_and_restart_preserve_unverified_guidance(tmp_path):
                     await allow_http("old")
                     gate.unlink()
                     reply.write_text(original.replace('"old"', '"new"'))
-                    restarted = await call("java_application", action="restart")
-                    assert restarted["restart_reason"] == "CLASS_NOT_LOADED", restarted
+                    restarted = await call("java_application", action="restart", hotswap=False)
+                    assert restarted["apply_method"] == "restart", restarted
                     assert restarted["pid"] != launched["pid"]
                     await check_unverified(restarted)
                     await allow_http("new")

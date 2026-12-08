@@ -32,6 +32,11 @@ $env:JOLINK_DOWNLOAD_MIRROR = 'cn'
 改为`official`即可强制使用官方源，自定义URL需遵守下方目录布局。
 `JOLINK_WORKER_JAVA_HOME`仍可以指定企业JDK，跳过JDK下载，但不替代Eclipse依赖。
 
+Windows MCP 宿主缺少 `PROCESSOR_*` 环境变量且 WMI 查询不可用时，Python 的
+`platform.machine()` 可能为空。此时按 Python 解释器的构建平台选择兼容的 x64 / ARM64
+Worker JDK，避免误报 `No bundled Worker JDK for Windows-`。未知架构仍明确报错，
+不修改项目 JDK 配置。更新 Python 实现后需重启 MCP 进程才能生效。
+
 ## 后台准备、进度和失败恢复
 
 - 后台准备只安装运行时文件，不启动Worker、不编译项目，不阻塞MCP握手。

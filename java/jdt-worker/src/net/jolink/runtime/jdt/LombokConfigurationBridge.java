@@ -90,10 +90,19 @@ final class LombokConfigurationBridge {
 
     static String configure(Path mapping) throws Exception {
         Map<Path, Path> originals = new LinkedHashMap<>();
+        Map<Path, Path> roots = new LinkedHashMap<>();
         for (String line : Files.readAllLines(mapping, StandardCharsets.UTF_8)) {
             if (line.isEmpty()) continue;
             String[] parts = line.split("\t", -1);
-            originals.put(decodePath(parts[0]), decodePath(parts[1]));
+            if (parts.length == 3 && "R".equals(parts[0])) roots.put(decodePath(parts[1]), decodePath(parts[2]));
+            else originals.put(decodePath(parts[0]), decodePath(parts[1]));
+        }
+        for (Map.Entry<Path, Path> root : roots.entrySet()) {
+            originals.put(root.getKey().resolve(".jolink-origin.java"), root.getValue().resolve(".jolink-origin.java"));
+            if (Files.isDirectory(root.getKey())) try (java.util.stream.Stream<Path> files = Files.walk(root.getKey())) {
+                files.filter(path -> path.toString().endsWith(".java")).forEach(path ->
+                    originals.put(path, root.getValue().resolve(root.getKey().relativize(path))));
+            }
         }
         if (System.getProperty("lombok.disableConfig") != null) {
             List<String> groups = new ArrayList<>();
@@ -109,7 +118,14 @@ final class LombokConfigurationBridge {
                     URI source = (URI) arguments[0];
                     Path original = null;
                     if (source != null && "file".equalsIgnoreCase(source.getScheme())) {
-                        original = bridge.originals.get(Paths.get(source).toAbsolutePath().normalize());
+                        Path privateSource = Paths.get(source).toAbsolutePath().normalize();
+                        original = bridge.originals.get(privateSource);
+                        if (original == null) for (Map.Entry<Path, Path> root : roots.entrySet()) {
+                            if (privateSource.startsWith(root.getKey())) {
+                                original = root.getValue().resolve(root.getKey().relativize(privateSource));
+                                break;
+                            }
+                        }
                     }
                     return bridge.resolver(original == null ? source : original.toUri(), null);
                 });
@@ -147,7 +163,16 @@ final class LombokConfigurationBridge {
             inputs.addAll(missingImports.getOrDefault(name, java.util.Collections.emptySet()));
             return result;
         });
-        return resolverConstructor.newInstance(invoke(forUri, cache, source), mapper);
+        Object start;
+        if (source != null && "file".equalsIgnoreCase(source.getScheme()) && !Files.exists(Paths.get(source))) {
+            // APT output lives only in the private workspace. Ask Lombok's own
+            // directory resolver about its native origin without creating files
+            // in the user's generated-source directory.
+            Method forDirectory = fileType.getDeclaredMethod("forDirectory", java.io.File.class);
+            forDirectory.setAccessible(true);
+            start = invoke(forDirectory, null, Paths.get(source).getParent().toFile());
+        } else start = invoke(forUri, cache, source);
+        return resolverConstructor.newInstance(start, mapper);
     }
 
     private String physicalPath(Object file) throws Exception {

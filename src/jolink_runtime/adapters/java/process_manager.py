@@ -75,6 +75,7 @@ class ProcessInfo:
         owned: bool = True,
         generation: int = 0,
         ready_port: int = 0,
+        ready_http: dict | None = None,
         startup_wait_timeout_seconds: float = 30.0,
         readiness_config_source: str = "not_configured",
         retained_files: tuple[Path, ...] = (),
@@ -89,6 +90,7 @@ class ProcessInfo:
         self.launch_mode = "jar" if jar_path else "class" if owned else "attached"
         self.owned = owned
         self.generation = generation
+        self.ready_http = ready_http
         self.ready_port = int(ready_port or 0)
         self.startup_wait_timeout_seconds = float(
             startup_wait_timeout_seconds
@@ -128,16 +130,16 @@ class ProcessInfo:
     def exit_code(self) -> int | None:
         return self.proc.poll() if self.proc is not None else None
 
-    def record_readiness_probe(self, ready: bool) -> None:
+    def record_readiness_probe(self, ready: bool, observation: str | None = None) -> None:
         """Record one TCP probe while preserving the first ready observation."""
         now = time.time()
         monotonic_now = time.monotonic()
         with self._readiness_lock:
             self._readiness_last_checked_at = now
-            self._readiness_last_result = (
+            self._readiness_last_result = observation or (
                 "connection_accepted" if ready else "connection_refused"
             )
-            if ready and self._startup_state != "ready":
+            if ready and self._startup_state == "starting":
                 self._startup_state = "ready"
                 self._ready_observed_at = now
                 self._ready_observed_monotonic = monotonic_now
@@ -201,6 +203,8 @@ class ProcessInfo:
                 "verified": state == "ready",
                 "last_result": self._readiness_last_result,
             }
+            if self.ready_http:
+                readiness.update(type="http", **self.ready_http)
             if self._readiness_last_checked_at is not None:
                 readiness["last_checked_at"] = _iso_timestamp(
                     self._readiness_last_checked_at
@@ -311,6 +315,7 @@ class ProcessManager:
         log_file: str | None = None,
         startup_timeout: float = 30.0,
         ready_port: int = 0,
+        ready_http: dict | None = None,
         startup_wait_timeout_seconds: float = 30.0,
         readiness_config_source: str = "not_configured",
         java_executable: str | os.PathLike[str] = "java",
@@ -445,6 +450,7 @@ class ProcessManager:
                     main_class,
                     jar_path=jar_path,
                     ready_port=ready_port,
+                    ready_http=ready_http,
                     startup_wait_timeout_seconds=(
                         startup_wait_timeout_seconds
                     ),
@@ -621,6 +627,9 @@ class ProcessManager:
             proc.pid, launch_mode, jar_path or main_class, jdwp_port,
             (time.monotonic() - started_at) * 1000, log_file or "-",
         )
+        if process.ready_http:
+            from ...launch.http_readiness import start_http_readiness
+            start_http_readiness(process)
         return process
 
     def observe_readiness(
@@ -648,6 +657,7 @@ class ProcessManager:
         snapshot = process.readiness_snapshot()
         if (
             refresh
+            and not process.ready_http
             and process.ready_port > 0
             and snapshot["startup_state"] == "starting"
         ):

@@ -140,6 +140,7 @@ def test_upstream_module_configuration_is_part_of_identity(plan, field, value, c
     (lease.root / "workspace").mkdir(parents=True)
     lease.mark_initialized()
     changed = {**plan.modules[0], field: value}
+    lease.release(clean=True)
     after = stabilized(replace(plan, modules=(changed, plan.modules[1])))
     assert after.fingerprint != before.fingerprint
     with caplog.at_level(logging.INFO):
@@ -173,6 +174,7 @@ def test_identity_diagnostics_are_lazy_and_only_report_field_names(plan, tmp_pat
                         identity={"processor_options": {"credential": "old-private-value"}})
     (first.root / "workspace").mkdir(parents=True)
     first.mark_initialized()
+    first.release(clean=True)
     with caplog.at_level(logging.INFO):
         second = store.claim(project_root=plan.project_root, module_root=plan.module_root,
                              identity={"processor_options": {"credential": "new-private-value"}})
@@ -180,6 +182,7 @@ def test_identity_diagnostics_are_lazy_and_only_report_field_names(plan, tmp_pat
     assert "old-private-value" not in caplog.text and "new-private-value" not in caplog.text
     (second.root / "workspace").mkdir(parents=True)
     second.mark_initialized()
+    second.release(clean=True)
     def unexpected(*args):
         raise AssertionError("disabled diagnostics must not calculate field differences")
     monkeypatch.setattr("jolink_runtime.launch.jdt_workspace_store._changed_fields", unexpected)

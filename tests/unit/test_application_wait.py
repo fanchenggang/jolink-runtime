@@ -139,8 +139,8 @@ def test_timeout_returns_original_background_task(action, timeout):
         assert payload["status"] == "starting"
         assert payload.get("test_run_id", payload.get("attempt_id")) == "original"
         assert not dispatcher.done.is_set()
-        assert "sleep" in payload["suggested_next_step"]
-        assert "Start-Sleep" in payload["suggested_next_step"]
+        assert "wait" in payload["suggested_next_step"]
+        assert payload["next_action"]["arguments"]["action"] == "wait"
         assert "10" not in payload["suggested_next_step"]
         assert len(dispatcher.calls) == 1
 

@@ -50,6 +50,7 @@ def capture_compilation_configuration(*, target_java_home, modules=(), target_mo
     target_java_home = Path(target_java_home)
     options = {
         "test_source_roots": (), "test_classpath_entries": (), "extra_jvm_arguments": (),
+        "module_root": target_module,
         **options,
         "classpath_entries": (
             *discover_target_system_entries(target_java_home, options["source_level"]),
@@ -106,8 +107,12 @@ def open_compile_session(configuration, *, store, project_root, module_root,
         arguments["modules"] = tuple(arguments["modules"].values())
         arguments["target_module"] = Path(arguments["target_module"])
         arguments["runtime_resources"] = module_resources(resource_modules)
-    compiler = factory(root=workspace.root, candidate=candidate, worker_java_home=worker_java.home,
-                       preserve_root_on_close=True, **arguments)
+    try:
+        compiler = factory(root=workspace.root, candidate=candidate, worker_java_home=worker_java.home,
+                           preserve_root_on_close=True, **arguments)
+    except BaseException:
+        workspace.release(clean=False)
+        raise
     return workspace, compiler
 
 

@@ -96,6 +96,14 @@ or silently switch installation sources. Installation is a separate user task.
   is useful. With a managed HTTP trigger, `wait_mode="blocking"` combines arming,
   triggering and waiting. Use separate `arm`/`await` for an intervening external action.
 
+For a Maven reactor, pass the selected tests' module directory and fully qualified
+selectors (for example, `example.ServiceTest#works`). Use the project's intended
+JDK: `java_home` also supplies the build JDK unless `build_java_home` is set.
+When a run reports `jdk_candidates`, inspect the rejected path/source and reason,
+then correct the JDK in `retry_arguments`. For selector errors use the returned
+module and qualified names, preserving the other working arguments. If several
+modules match, choose the intended one or use `discover` in that module.
+
 Example — tool `java_fast_test` (replace the example project and selector):
 
 ```json
@@ -111,10 +119,10 @@ Example — tool `java_application` (an application already managed by joLink):
 ## Read results, then continue
 
 - Launch, restart and Fast Test wait up to `timeout`, capped at 30 seconds.
-  Cold preparation can take minutes. A returned background attempt is not failure
-  or completion. Keep its ID, choose an appropriate waiting interval, then call
-  `java_status(action="status")`; do not rapidly poll or submit duplicate work.
-  Follow `fast_test`, or `active_operation` / `last_reload`, for the original task.
+  Cold preparation can take minutes. For a pending task, follow the returned
+  `next_action` with the original ID. On servers advertising `java_status(action="wait")`,
+  pass `test_run_id`, `attempt_id` or `reload_id` as returned. On older servers
+  observe the original task with `java_status(action="status")`.
   `previous_startup_ms` on launch/restart is a locally persisted JVM startup observation,
   excluding compilation, not a readiness guarantee; it can be null.
 - `java_status(action="status")` is a compact overview. Follow its `next_action`
@@ -128,7 +136,7 @@ Example — tool `java_application` (an application already managed by joLink):
   after a timeout reply or failed-test details, follow `next_action` or call
   `java_fast_test(action="result", test_run_id=...)`; this reads the retained
   result without rerunning tests. Read details when needed, not on every poll.
-  Results are retained only for the active/latest completed run in this MCP session.
+  Servers exposing `history` retain the active task and the latest 20 finished runs per MCP session.
   `passed=false` is a test outcome;
   compilation/infrastructure errors are different. Report the tests actually run,
   not a claim that the entire project's build or test suite passed.
@@ -152,3 +160,40 @@ Keep the project's intended JDK and build settings.
 Use normal Maven/Gradle for packaging, full lifecycle/CI validation, or work the
 current joLink result shows it cannot perform. Report that concrete gap; do not
 silently weaken the project to turn a rejected workflow into a claimed success.
+
+## Development workflows available in the tool schema
+
+- Given an editor location, use `java_fast_test(project_path=..., test_file=..., line=...)`.
+  Lines start at 1. Read `resolved_location` and the actual test count. If the line
+  is in a helper, choose a returned `runnable_tests` selector when it matches the task.
+- For tests spanning modules, use `action="run_grouped"` with explicit module/test
+  groups, or pass the selected tests at a Maven reactor root and inspect ambiguous
+  matches. Read each module result and the totals.
+- Compare two completed runs with `action="compare", baseline=..., current=...`.
+  IDs are session-local. Export each `action="comparison_record"` before closing
+  separate sessions, then pass the returned record objects. Check selection, JDK,
+  framework and tests seen on only one side before interpreting changed outcomes.
+- Diagnose slow tests using `preparation.model` (probe, disk, memory), the miss reason,
+  phase timings and `compiled_source_count`. Compilation overlaps bootstrap time.
+- Find selectors with java_fast_test(action="discover", project_path="/project").
+  Filter package_prefix / class_name; page with offset / limit on discover or result.
+  Dynamic factories are containers, not an enumeration of runtime instances.
+- Inspect history (20 session-local records) and rerun_failed(test_run_id="...") after
+  fixing source. Check rerun_of and rerun_expanded_selectors, not just eight visible traces.
+  execution_timeout is the shared Runner budget (0.1–3600 seconds, default 300).
+  MCP timeout only bounds the current wait, at most 30 seconds.
+- Pass next_cursor back to java_status(action="logs") to read new output. Match source;
+  inspect cursor_reset_reason and continue while has_more. Summaries can outlive log files.
+- Declare processor input paths per module in .jolink.json:
+  {"processor_inputs":{"main":["templates"],"test":["src/test/processor-inputs"]}}.
+  Only explicit inputs are tracked; Fast Test and launch/restart share compiler state logic.
+- For HTTP readiness, pass ready_http={"url":"http://127.0.0.1:8080/health","expected_status":200}.
+  ready_port must match. Restart inherits; ready_http:null clears HTTP checking.
+  A passing health endpoint is neither ongoing monitoring nor business acceptance.
+- Breakpoints accept condition and per-wait hit_count. Boolean conditions run in the event
+  thread's top frame and can mutate state. False resumes; errors retain suspension.
+  step uses suspension_id, step_mode (into/over/out), optional step_excludes and existing
+  wait modes/handles. Always use the new suspension ID returned by a step.
+- apply_method="deferred_load" leaves unloaded classes on disk for normal future loading.
+  Check redefined_classes / deferred_classes, then invoke the real application path;
+  do not report deferred classes as already hot-swapped or behaviorally verified.

@@ -89,6 +89,7 @@ def load_module_worlds(
         modules.append(
             {
                 "module_root": str(directory),
+                "generated_source_directory": snapshot.get("generatedSourceOutputDirectory"),
                 "source_roots": [
                     path
                     for path in snapshot["compileSourceRoots"]
@@ -155,6 +156,7 @@ def load_module_worlds(
                 processing, processor_path(processing)
             )
             modules[-1]["test_compiler"] = {
+                "generated_source_directory": snapshot.get("testGeneratedSourceOutputDirectory"),
                 "skipped_compiler_checks": list(maven._compiler_argument_profile(
                     maven._compiler_configurations(maven._find_build_plugin(scoped, "maven-compiler-plugin"))
                 ).skipped_checks),

@@ -32,6 +32,17 @@ def start_project_restart(runtime, action):
         request = replace(request, java_home=Path(home).expanduser().resolve(strict=False))
         if prepared is not None:
             prepared = replace(prepared, request=replace(prepared.request, java_home=request.java_home))
+    if "ready_http" in getattr(action, "_launch_overrides", ()):
+        request = replace(request, ready_http=action.ready_http, ready_port=action.ready_port or request.ready_port)
+        if prepared is not None:
+            prepared = replace(prepared, request=request)
+    if "ready_port" in getattr(action, "_launch_overrides", ()):
+        from .http_readiness import parse_ready_http
+        try:
+            parse_ready_http(request.ready_http, action.ready_port or request.ready_port)
+        except ValueError as error:
+            return RuntimeResult(ok=False, error=str(error), data={
+                "error_code": "INVALID_ARGUMENT", "argument": "ready_port"})
     # A stopped/unavailable session or changed build model uses the existing
     # launch path, including its Probe cache refresh and persistent workspace.
     if (prepared is None or session is None or not session.refresh_compile_ready()
@@ -63,6 +74,11 @@ def restart_compiled(runtime, action, *, attempt_id, prepared, session):
                           startup_wait_timeout_seconds=action.startup_wait_timeout_seconds)
     if "jdwp_port" in getattr(action, "_launch_overrides", ()):
         request = replace(request, jdwp_port=action.jdwp_port)
+    if "ready_http" in getattr(action, "_launch_overrides", ()):
+        request = replace(request, ready_http=action.ready_http)
+    from .http_readiness import parse_ready_http
+    http, port = parse_ready_http(request.ready_http, request.ready_port)
+    request = replace(request, ready_http=http, ready_port=port)
     plan = prepared.jvm_plan
     if request.java_home is not None:
         plan = replace(plan, java_executable=java_executable_path(request.java_home))
@@ -157,6 +173,7 @@ def _launch_compiled(
                 vm_args=list(selected_plan.jvm_args),
                 log_file=log_file,
                 ready_port=request.ready_port,
+                **({"ready_http": request.ready_http} if request.ready_http else {}),
                 startup_wait_timeout_seconds=(
                     request.startup_wait_timeout_seconds
                 ),

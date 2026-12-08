@@ -23,6 +23,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--java-home", type=Path, required=True)
     parser.add_argument("--worker-java-home", type=Path)
+    parser.add_argument("--junit4-jar", type=Path)
     parser.add_argument("--maven", type=Path)
     parser.add_argument("--gradle", type=Path)
     parser.add_argument(
@@ -99,6 +100,7 @@ def main() -> int:
             str(args.java_home),
             "--maven",
             str(maven),
+            *(["--junit4-jar", str(args.junit4_jar)] if args.junit4_jar else []),
         ],
         cwd=repository,
     )

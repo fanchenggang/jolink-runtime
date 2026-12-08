@@ -41,7 +41,7 @@ def class_majors(jar: bytes) -> set[int]:
         }
 
 
-def build_runner(java_home: Path) -> bytes:
+def build_runner(java_home: Path, junit4_jar: Path) -> bytes:
     javac = java_home / "bin" / ("javac.exe" if os.name == "nt" else "javac")
     with tempfile.TemporaryDirectory(prefix="jolink-test-runner-build-") as raw:
         classes = Path(raw) / "classes"
@@ -57,7 +57,8 @@ def build_runner(java_home: Path) -> bytes:
                 "8",
                 "-d",
                 str(classes),
-                str(RUNNER_SOURCE),
+                "-classpath", str(junit4_jar),
+                str(RUNNER_SOURCE), str(RUNNER_SOURCE.with_name("JUnit4Outcomes.java")),
             ],
             cwd=ROOT,
             check=True,
@@ -136,7 +137,7 @@ def build_probe(java_home: Path, maven: Path) -> tuple[bytes, bytes, str]:
         env=environment,
         check=True,
     )
-    jar = target / "jolink-maven-probe-0.1.0-fasttest34.jar"
+    jar = target / "jolink-maven-probe-0.1.0-fasttest36.jar"
     jar_bytes = jar.read_bytes()
     if class_majors(jar_bytes) != {52}:
         raise RuntimeError("Maven Probe is not pure Java 8 bytecode")
@@ -160,9 +161,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--java-home", type=Path, required=True)
     parser.add_argument("--maven", type=Path, required=True)
+    parser.add_argument("--junit4-jar", type=Path, default=Path.home() / ".m2/repository/junit/junit/4.13.2/junit-4.13.2.jar",
+                        help="Compile-only JUnit 4 API for the event listener (not packaged).")
     args = parser.parse_args()
     java_home = args.java_home.expanduser().resolve(strict=True)
-    runner = build_runner(java_home)
+    runner = build_runner(java_home, args.junit4_jar.resolve(strict=True))
     probe, probe_pom, implementation_id = build_probe(
         java_home, args.maven.expanduser().resolve(strict=True)
     )
@@ -181,7 +184,7 @@ def main() -> int:
             "schema": "jolink.maven-build-world-probe.v2",
             "group_id": "io.jolink",
             "artifact_id": "jolink-maven-probe",
-            "version": "0.1.0-fasttest34",
+            "version": "0.1.0-fasttest36",
             "sha256": sha256(probe),
             "pom_sha256": sha256(probe_pom),
             "implementation_id": implementation_id,

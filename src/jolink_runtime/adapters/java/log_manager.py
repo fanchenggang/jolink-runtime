@@ -206,6 +206,8 @@ class LogManager:
     """Manage log file creation and reading."""
 
     def __init__(self, base_dir: str | None = None):
+        from ...launch.log_cursor import LogCursors
+        self.cursors = LogCursors()
         self._base_dir = base_dir or os.path.join(tempfile.gettempdir(), "jolink-logs")
         os.makedirs(self._base_dir, exist_ok=True)
         self._current_file: str | None = None

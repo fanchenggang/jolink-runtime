@@ -711,25 +711,42 @@ class MavenBuildSystemAdapter:
 
         build_major = build_jdk.compiler_major_version
         runtime_major = runtime_jdk.major_version
-        if build_major is None or runtime_major is None:
+        unverified = build_major is None or runtime_major is None
+        if unverified or target_level > build_major or target_level > runtime_major:
             raise MavenResolutionError(
                 LaunchErrorCode.FAST_COMPILE_JDK_INCOMPATIBLE,
-                "The build and runtime JDK platform versions are unverified.",
+                (
+                    f"Compiler target Java {target_level}; selected build javac "
+                    f"{build_major if build_major is not None else 'unknown'} "
+                    f"({build_jdk.home}, source={build_jdk.source}); "
+                    f"selected runtime Java {runtime_major if runtime_major is not None else 'unknown'} "
+                    f"({runtime_jdk.home}, source={runtime_jdk.source}). "
+                    + ("JDK platform versions could not be verified." if unverified
+                       else "The selected JDK cannot support the compiler target.")
+                ),
                 retryable=False,
                 suggested_next_step=(
-                    "Use JDK installations with readable JAVA_HOME/release "
-                    "metadata, or use the formal Maven build and restart."
+                    f"Retry java_fast_test or java_application(action='launch') "
+                    f"with build_java_home pointing to a verified JDK {target_level} "
+                    f"or newer. Set java_home as well if the test/application JVM "
+                    f"needs overriding. Alternatively correct the IDEA Maven Runner "
+                    f"JDK / project SDK or JAVA_HOME shown by the selection source. "
+                    f"Explicit JDK choices are preserved; joLink does not switch JDKs automatically."
                 ),
-            )
-        if target_level > build_major or target_level > runtime_major:
-            raise MavenResolutionError(
-                LaunchErrorCode.FAST_COMPILE_JDK_INCOMPATIBLE,
-                "The compiler target is incompatible with the selected JDKs.",
-                retryable=False,
-                suggested_next_step=(
-                    "Use compatible build/runtime JDKs or the formal Maven "
-                    "build and restart."
-                ),
+                context={
+                    "jdk_compatibility": {
+                        "source_level": source_level,
+                        "target_level": target_level,
+                        "release_level": release_level,
+                        "build_java_home": str(build_jdk.home),
+                        "build_jdk_source": build_jdk.source,
+                        "build_java_major": build_jdk.major_version,
+                        "build_javac_major": build_major,
+                        "runtime_java_home": str(runtime_jdk.home),
+                        "runtime_jdk_source": runtime_jdk.source,
+                        "runtime_java_major": runtime_major,
+                    }
+                },
             )
         if build_major >= 9:
             if release_level is None and source_level != target_level:

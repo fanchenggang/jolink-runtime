@@ -35,6 +35,9 @@ def test_test_tool_is_discoverable_and_its_schema_is_focused():
         "maven_home",
         "maven_settings",
         "timeout",
+        "execution_timeout",
+        "test_file", "line", "groups", "baseline", "current",
+        "package_prefix", "class_name", "offset", "limit",
         "test_run_id",
     }
     assert properties["action"]["default"] == "run"
@@ -43,7 +46,8 @@ def test_test_tool_is_discoverable_and_its_schema_is_focused():
     assert "tail" in tools["java_status"].inputSchema["properties"]
     for name in ("java_application", "java_debugger"):
         assert "tests" not in tools[name].inputSchema["properties"]
-        assert "test_run_id" not in tools[name].inputSchema["properties"]
+        if name != "java_status":
+            assert "test_run_id" not in tools[name].inputSchema["properties"]
 
 
 @pytest.mark.parametrize("explicit_action", [False, True])

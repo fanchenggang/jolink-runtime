@@ -5,16 +5,10 @@ from __future__ import annotations
 import logging
 import sys
 
-import anyio
-import mcp.server.stdio
-from mcp.server.lowlevel import NotificationOptions
-
 from ..core.diagnostic_logging import (
     configure_private_diagnostic_logging,
     diagnostic_log_level,
 )
-from ..launch.runtime_preparation import RuntimePreparation
-from ..server.mcp_server import create_mcp_server
 
 
 def _configure_stderr_logging() -> None:
@@ -40,6 +34,11 @@ def _configure_stderr_logging() -> None:
 
 
 async def run_stdio() -> None:
+    import mcp.server.stdio
+    from mcp.server.lowlevel import NotificationOptions
+    from ..launch.runtime_preparation import RuntimePreparation
+    from ..server.mcp_server import create_mcp_server
+
     server = create_mcp_server(preparation=RuntimePreparation())
     async with mcp.server.stdio.stdio_server() as (
         read_stream,
@@ -55,13 +54,20 @@ async def run_stdio() -> None:
         )
 
 
-def main() -> None:
+def serve() -> None:
+    import anyio
+
     _configure_stderr_logging()
     anyio.run(run_stdio)
 
 
+def main() -> int:
+    from .process_observer import observe_server
+    return observe_server()
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
 
 
 __all__ = ["main", "run_stdio"]

@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +35,15 @@ public final class TestRunner {
     private static final int MAX_FAILURES = 8;
     private static final int MAX_TEXT = 8 * 1024;
     private static final Properties TEST_OPTIONS = new Properties();
+    private static boolean DISCOVERY_ONLY;
+    private static final Map<String, String> OUTCOMES = new LinkedHashMap<>();
+
+    static synchronized void outcome(String key, String status) {
+        String prior = OUTCOMES.get(key);
+        if ("failed".equals(prior) || ("passed".equals(prior) && "skipped".equals(status))) return;
+        OUTCOMES.put(key, status);
+    }
+
 
     private static String[] optionValues(String name) {
         String value = TEST_OPTIONS.getProperty(name, "").trim();
@@ -74,7 +84,17 @@ public final class TestRunner {
             ClassLoader loader = ClassLoader.getSystemClassLoader();
             Thread.currentThread().setContextClassLoader(loader);
             String order = options.get("run-order");
-            Result result = runSelected(selectors, loader, framework, order);
+            DISCOVERY_ONLY = "discover".equals(options.get("mode"));
+            Result result = DISCOVERY_ONLY ? discoverSelected(selectors, loader) : runSelected(selectors, loader, framework, order);
+            if (!DISCOVERY_ONLY) {
+                Path file = Paths.get(selectorsFile).resolveSibling("outcomes.jsonl");
+                try (BufferedWriter writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
+                    for (Map.Entry<String, String> entry : OUTCOMES.entrySet()) {
+                        writer.write("[" + json(entry.getKey()) + "," + json(entry.getValue()) + "]");
+                        writer.newLine();
+                    }
+                }
+            }
             emit(protocol, resultJson(
                     token,
                     runId,
@@ -146,6 +166,12 @@ public final class TestRunner {
         Class<?> coreType = Class.forName(
                 "org.junit.runner.JUnitCore", true, loader);
         Object core = coreType.getConstructor().newInstance();
+        if (!DISCOVERY_ONLY) {
+            Object recorder = Class.forName("net.jolink.runtime.test.JUnit4Outcomes", true, loader)
+                    .getConstructor().newInstance();
+            coreType.getMethod("addListener", Class.forName("org.junit.runner.notification.RunListener", true, loader))
+                    .invoke(core, recorder);
+        }
         Method run = coreType.getMethod("run", requestType);
         Method classRequest = requestType.getMethod("aClass", Class.class);
         Method methodRequest = requestType.getMethod(
@@ -169,6 +195,12 @@ public final class TestRunner {
                 request = requestType.getMethod("filterWith", Class.forName("org.junit.runner.manipulation.Filter", true, loader))
                     .invoke(request, filter);
             }
+            if (DISCOVERY_ONLY) {
+                Object runner = requestType.getMethod("getRunner").invoke(request);
+                Object description = Class.forName("org.junit.runner.Runner", true, loader).getMethod("getDescription").invoke(runner);
+                discoverJUnit4(total, description, loader);
+                continue;
+            }
             Object result = run.invoke(core, request);
             long runCount = number(result, "getRunCount");
             long failureCount = number(result, "getFailureCount");
@@ -186,6 +218,14 @@ public final class TestRunner {
             List<Object> failures = (List<Object>) result.getClass()
                     .getMethod("getFailures").invoke(result);
             for (Object failure : failures) {
+                Object description = failure.getClass().getMethod("getDescription").invoke(failure);
+                Class<?> descriptionType = Class.forName("org.junit.runner.Description", true, loader);
+                String failedClass = (String) descriptionType.getMethod("getClassName").invoke(description);
+                String failedMethod = (String) descriptionType.getMethod("getMethodName").invoke(description);
+                boolean expanded = failedMethod == null || failedMethod.contains("[");
+                failedMethod = failedMethod == null ? null : uniqueMethod(
+                        failedClass, failedMethod.replaceFirst("\\[.*$", ""), loader);
+                total.addSelector(failedClass, failedMethod, expanded || failedMethod == null);
                 total.addFailure(failure(
                         String.valueOf(failure.getClass()
                                 .getMethod("getTestHeader").invoke(failure)),
@@ -247,13 +287,36 @@ public final class TestRunner {
         Object listener = listenerType.getConstructor().newInstance();
         Class<?> listenerInterface = Class.forName(
                 "org.junit.platform.launcher.TestExecutionListener", true, loader);
-        Object listenerArray = Array.newInstance(listenerInterface, 1);
+        Object recorder = java.lang.reflect.Proxy.newProxyInstance(loader, new Class<?>[]{listenerInterface},
+                (proxy, event, values) -> {
+                    String name = event.getName();
+                    if ("hashCode".equals(name)) return System.identityHashCode(proxy);
+                    if ("equals".equals(name)) return proxy == values[0];
+                    if ("toString".equals(name)) return "joLink test outcomes";
+                    if ("executionFinished".equals(name) || "executionSkipped".equals(name)) {
+                        Object id = values[0];
+                        Class<?> identifier = Class.forName("org.junit.platform.launcher.TestIdentifier", true, loader);
+                        String status = "executionSkipped".equals(name) ? "skipped"
+                                : values[1].getClass().getMethod("getStatus").invoke(values[1]).toString();
+                        if ((Boolean) identifier.getMethod("isTest").invoke(id) || "FAILED".equals(status)) {
+                            String key = (String) identifier.getMethod("getUniqueId").invoke(id);
+                            outcome(key, "FAILED".equals(status) ? "failed" : "SUCCESSFUL".equals(status) ? "passed" : "skipped");
+                        }
+                    }
+                    return null;
+                });
+        Object listenerArray = Array.newInstance(listenerInterface, 2);
+        Array.set(listenerArray, 1, recorder);
         Array.set(listenerArray, 0, listener);
         Class<?> launcherType = Class.forName(
                 "org.junit.platform.launcher.Launcher", true, loader);
         Object launcher = Class.forName(
                 "org.junit.platform.launcher.core.LauncherFactory", true, loader)
                 .getMethod("create").invoke(null);
+        Object testPlan = launcherType.getMethod("discover",
+                Class.forName("org.junit.platform.launcher.LauncherDiscoveryRequest", true, loader))
+                .invoke(launcher, request);
+        if (DISCOVERY_ONLY) return discoverJUnit5(testPlan, loader);
         launcherType.getMethod(
                 "registerTestExecutionListeners", listenerArray.getClass())
                 .invoke(launcher, listenerArray);
@@ -300,6 +363,7 @@ public final class TestRunner {
                     .getMethod("getDisplayName").invoke(identifier));
             Throwable error = (Throwable) failureType
                     .getMethod("getException").invoke(item);
+            addJUnit5Selector(result, identifier, testPlan, loader);
             result.addFailure(failure(name, error));
         }
         return result;
@@ -308,12 +372,7 @@ public final class TestRunner {
     private static String junit5MethodSelector(
             Selector selector, ClassLoader loader) throws Exception {
         Class<?> type = Class.forName(selector.className, false, loader);
-        List<Method> matches = new ArrayList<Method>();
-        for (Method method : type.getDeclaredMethods()) {
-            if (selector.methodName.equals(method.getName())) {
-                matches.add(method);
-            }
-        }
+        List<Method> matches = namedMethods(type, selector.methodName);
         if (matches.size() > 1) {
             throw new IllegalArgumentException(
                     "An overloaded JUnit 5 method requires a signature selector.");
@@ -481,13 +540,25 @@ public final class TestRunner {
                 0, System.currentTimeMillis() - started);
         Class<?> testResultType = Class.forName(
                 "org.testng.ITestResult", true, loader);
+        for (List<Object> entries : java.util.Arrays.asList(passed, skipped, failed, partial, configurationFailures)) {
+            String status = entries == passed ? "passed" : entries == skipped ? "skipped" : "failed";
+            for (Object item : entries) {
+                Object testClass = testResultType.getMethod("getTestClass").invoke(item);
+                String owner = (String) Class.forName("org.testng.IClass", true, loader).getMethod("getName").invoke(testClass);
+                String method = (String) testResultType.getMethod("getName").invoke(item);
+                outcome(owner + "#" + method, status);
+            }
+        }
         for (Object item : failed) {
+            addTestNgSelector(result, item, testResultType, loader, false);
             result.addFailure(testNgFailure(item, testResultType));
         }
         for (Object item : partial) {
+            addTestNgSelector(result, item, testResultType, loader, false);
             result.addFailure(testNgFailure(item, testResultType));
         }
         for (Object item : configurationFailures) {
+            addTestNgSelector(result, item, testResultType, loader, true);
             result.addFailure(testNgFailure(item, testResultType));
         }
         return result;
@@ -789,7 +860,188 @@ public final class TestRunner {
                     .append(",\"trace\":").append(json(failure.trace))
                     .append('}');
         }
+        out.append("],\"failed_selectors\":");
+        appendStrings(out, result.failedSelectors);
+        out.append(",\"rerun_expanded_selectors\":");
+        appendStrings(out, result.expandedSelectors);
+        out.append(",\"rerun_incomplete\":").append(result.rerunIncomplete);
+        out.append(",\"discovered_tests\":[");
+        boolean firstDiscovery = true;
+        for (Map.Entry<String, String> entry : result.discovered.entrySet()) {
+            if (!firstDiscovery) out.append(',');
+            firstDiscovery = false;
+            out.append("{\"selector\":").append(json(entry.getKey())).append(",\"framework\":").append(json(entry.getValue())).append(",\"kind\":").append(json(result.discoveryKinds.getOrDefault(entry.getKey(), entry.getKey().contains("#") ? "method" : "class"))).append('}');
+        }
         return out.append("]}").toString();
+    }
+
+    private static void appendStrings(StringBuilder out, Collection<String> values) {
+        out.append('[');
+        boolean first = true;
+        for (String value : values) {
+            if (!first) out.append(',');
+            first = false;
+            out.append(json(value));
+        }
+        out.append(']');
+    }
+
+    private static Result discoverSelected(List<String> candidates, ClassLoader loader) throws Exception {
+        Result total = new Result();
+        total.framework = "discovery";
+        for (String candidate : candidates) {
+            Class<?> type = Class.forName(candidate, false, loader);
+            if (type.isInterface() || java.lang.reflect.Modifier.isAbstract(type.getModifiers()) || type.isAnonymousClass()) continue;
+            String framework = selectorFramework(candidate, loader);
+            if ("junit4".equals(framework)) total.merge(runJUnit4(Collections.singletonList(candidate), loader));
+            else if ("junit5".equals(framework)) total.merge(runJUnit5(Collections.singletonList(candidate), loader));
+            else if ("testng".equals(framework)) total.merge(discoverTestNG(type, loader));
+        }
+        return total;
+    }
+
+    private static void discoverJUnit4(Result result, Object description, ClassLoader loader) throws Exception {
+        Class<?> type = Class.forName("org.junit.runner.Description", true, loader);
+        String className = (String) type.getMethod("getClassName").invoke(description);
+        String method = (String) type.getMethod("getMethodName").invoke(description);
+        if (className != null && method != null) {
+            method = method.replaceFirst("\\[.*$", "");
+            method = uniqueMethod(className, method, loader);
+            result.discovered.put(className + (method == null ? "" : "#" + method), "junit4");
+        }
+        for (Object child : (List<?>) type.getMethod("getChildren").invoke(description)) discoverJUnit4(result, child, loader);
+    }
+
+    private static Result discoverJUnit5(Object plan, ClassLoader loader) throws Exception {
+        Result result = new Result();
+        Class<?> planType = Class.forName("org.junit.platform.launcher.TestPlan", true, loader);
+        Class<?> idType = Class.forName("org.junit.platform.launcher.TestIdentifier", true, loader);
+        Set<Object> all = new LinkedHashSet<Object>();
+        for (Object root : (Set<?>) planType.getMethod("getRoots").invoke(plan)) {
+            all.add(root);
+            all.addAll((Set<?>) planType.getMethod("getDescendants", idType).invoke(plan, root));
+        }
+        for (Object identifier : all) {
+            java.util.Optional<?> optional = (java.util.Optional<?>) idType.getMethod("getSource").invoke(identifier);
+            if (!optional.isPresent()) continue;
+            Object source = optional.get();
+            String type = source.getClass().getName();
+            if (type.endsWith(".MethodSource")) {
+                String cls = (String) source.getClass().getMethod("getClassName").invoke(source);
+                String method = (String) source.getClass().getMethod("getMethodName").invoke(source);
+                method = uniqueMethod(cls, method, loader);
+                String selector = cls + (method == null ? "" : "#" + method);
+                result.discovered.put(selector, "junit5");
+                result.discoveryKinds.put(selector, method == null ? "class" : (Boolean.TRUE.equals(idType.getMethod("isContainer").invoke(identifier)) ? "container" : "method"));
+            }
+        }
+        return result;
+    }
+
+    private static Result discoverTestNG(Class<?> type, ClassLoader loader) throws Exception {
+        Result result = new Result();
+        Class<?> annotationFinder = Class.forName("org.testng.internal.annotations.JDK15AnnotationFinder", true, loader);
+        Object transformer = Class.forName("org.testng.internal.annotations.DefaultAnnotationTransformer", true, loader).getConstructor().newInstance();
+        Object finder = annotationFinder.getConstructors()[0].newInstance(transformer);
+        Class<?> helper = Class.forName("org.testng.internal.annotations.AnnotationHelper", true, loader);
+        Class<?> testAnnotation = Class.forName("org.testng.annotations.ITestAnnotation", true, loader);
+        Object xmlTest = Class.forName("org.testng.xml.XmlTest", true, loader).getConstructor().newInstance();
+        Method discover = null;
+        for (Method method : helper.getMethods()) if (method.getName().equals("findMethodsWithAnnotation")) { discover = method; break; }
+        if (discover == null) throw new IllegalStateException("TestNG does not expose annotation discovery.");
+        Object methods;
+        if (discover.getParameterTypes().length == 4) methods = discover.invoke(null, type, testAnnotation, finder, xmlTest);
+        else {
+            Object factory = Class.forName("org.testng.internal.objects.ObjectFactoryImpl", true, loader).getConstructor().newInstance();
+            methods = discover.invoke(null, factory, type, testAnnotation, finder, xmlTest);
+        }
+        Class<?> methodType = Class.forName("org.testng.ITestNGMethod", true, loader);
+        for (int i = 0; i < Array.getLength(methods); i++) {
+            Object method = Array.get(methods, i);
+            if (!Boolean.TRUE.equals(methodType.getMethod("getEnabled").invoke(method))) continue;
+            Set<String> groups = new LinkedHashSet<String>(java.util.Arrays.asList((String[]) methodType.getMethod("getGroups").invoke(method)));
+            String[] includes = optionValues("groups"), excludes = optionValues("excluded_groups");
+            if (includes.length > 0 && Collections.disjoint(groups, java.util.Arrays.asList(includes))) continue;
+            if (!Collections.disjoint(groups, java.util.Arrays.asList(excludes))) continue;
+            String name = uniqueMethod(type.getName(), (String) methodType.getMethod("getMethodName").invoke(method), loader);
+            result.discovered.put(type.getName() + (name == null ? "" : "#" + name), "testng");
+        }
+        return result;
+    }
+
+    private static void addTestNgSelector(Result result, Object item, Class<?> type,
+                                          ClassLoader loader, boolean configuration) throws Exception {
+        Object testClass = type.getMethod("getTestClass").invoke(item);
+        String className = (String) Class.forName("org.testng.ITestClass", true, loader)
+                .getMethod("getName").invoke(testClass);
+        Object method = type.getMethod("getMethod").invoke(item);
+        String methodName = (String) Class.forName("org.testng.ITestNGMethod", true, loader)
+                .getMethod("getMethodName").invoke(method);
+        Object[] parameters = (Object[]) type.getMethod("getParameters").invoke(item);
+        methodName = configuration ? null : uniqueMethod(className, methodName, loader);
+        result.addSelector(className, methodName,
+                methodName == null || parameters.length > 0);
+    }
+
+    private static String uniqueMethod(String cls, String name, ClassLoader loader) throws Exception {
+        return namedMethods(Class.forName(cls, false, loader), name).size() == 1 ? name : null;
+    }
+
+    private static List<Method> namedMethods(Class<?> type, String name) {
+        Map<String, Method> methods = new LinkedHashMap<String, Method>();
+        collectNamedMethods(type, name, methods, new LinkedHashSet<Class<?>>());
+        return new ArrayList<Method>(methods.values());
+    }
+
+    private static void collectNamedMethods(Class<?> type, String name,
+            Map<String, Method> methods, Set<Class<?>> visited) {
+        if (type == null || !visited.add(type)) return;
+        for (Method method : type.getDeclaredMethods()) {
+            if (name.equals(method.getName()) && !method.isBridge() && !method.isSynthetic()) {
+                String signature = java.util.Arrays.toString(method.getParameterTypes());
+                if (!methods.containsKey(signature)) methods.put(signature, method);
+            }
+        }
+        for (Class<?> contract : type.getInterfaces()) collectNamedMethods(contract, name, methods, visited);
+        collectNamedMethods(type.getSuperclass(), name, methods, visited);
+    }
+
+    private static void addJUnit5Selector(Result result, Object identifier, Object plan,
+                                         ClassLoader loader) throws Exception {
+        Class<?> idType = Class.forName("org.junit.platform.launcher.TestIdentifier", true, loader);
+        Class<?> planType = Class.forName("org.junit.platform.launcher.TestPlan", true, loader);
+        String uniqueId = (String) idType.getMethod("getUniqueId").invoke(identifier);
+        boolean expanded = uniqueId.contains("[test-template-invocation:") || uniqueId.contains("[dynamic-");
+        Object current = identifier;
+        while (current != null) {
+            java.util.Optional<?> source = (java.util.Optional<?>) idType.getMethod("getSource").invoke(current);
+            if (source.isPresent()) {
+                Object value = source.get();
+                String type = value.getClass().getName();
+                if (type.equals("org.junit.platform.engine.support.descriptor.MethodSource")) {
+                    String cls = (String) value.getClass().getMethod("getClassName").invoke(value);
+                    String method = uniqueMethod(cls, (String) value.getClass().getMethod("getMethodName").invoke(value), loader);
+                    result.addSelector(cls, method, expanded || method == null);
+                    return;
+                }
+                if (type.equals("org.junit.platform.engine.support.descriptor.ClassSource")) {
+                    result.addSelector((String) value.getClass().getMethod("getClassName").invoke(value), null, true);
+                    return;
+                }
+            }
+            java.util.Optional<?> parent = (java.util.Optional<?>) idType.getMethod("getParentId").invoke(current);
+            current = null;
+            String parentId = parent.isPresent() ? String.valueOf(parent.get()) : "";
+            while (!parentId.isEmpty() && current == null) {
+                try { current = planType.getMethod("getTestIdentifier", String.class).invoke(plan, parentId); }
+                catch (InvocationTargetException missingDynamicParent) {
+                    int slash = parentId.lastIndexOf('/');
+                    parentId = slash < 0 ? "" : parentId.substring(0, slash);
+                }
+            }
+            expanded = true;
+        }
+        result.rerunIncomplete = true;
     }
 
     private static void emit(BufferedWriter protocol, String frame)
@@ -860,6 +1112,24 @@ public final class TestRunner {
         long skipped;
         long durationMs;
         final List<Failure> failures = new ArrayList<Failure>();
+        final Set<String> failedSelectors = new LinkedHashSet<String>();
+        final Set<String> expandedSelectors = new LinkedHashSet<String>();
+        boolean rerunIncomplete;
+        final Map<String, String> discovered = new LinkedHashMap<String, String>();
+        final Map<String, String> discoveryKinds = new LinkedHashMap<String, String>();
+
+        void addSelector(String className, String methodName, boolean expanded) {
+            if (className == null || className.isEmpty()) { rerunIncomplete = true; return; }
+            String method = methodName == null ? null : methodName.replaceFirst("\\[.*$", "");
+            if (method != null && !method.matches("[A-Za-z_$][A-Za-z0-9_$]*")) { method = null; expanded = true; }
+            String selector = className + (method == null ? "" : "#" + method);
+            if (method == null) {
+                failedSelectors.removeIf(item -> item.startsWith(className + "#"));
+                expandedSelectors.removeIf(item -> item.startsWith(className + "#"));
+            } else if (failedSelectors.contains(className)) return;
+            failedSelectors.add(selector);
+            if (expanded || method == null) expandedSelectors.add(selector);
+        }
 
         void addFailure(Failure failure) {
             if (failures.size() < MAX_FAILURES) {
@@ -868,6 +1138,11 @@ public final class TestRunner {
         }
 
         void merge(Result other) {
+            discovered.putAll(other.discovered);
+            discoveryKinds.putAll(other.discoveryKinds);
+            failedSelectors.addAll(other.failedSelectors);
+            expandedSelectors.addAll(other.expandedSelectors);
+            rerunIncomplete |= other.rerunIncomplete;
             tests += other.tests;
             passed += other.passed;
             failed += other.failed;

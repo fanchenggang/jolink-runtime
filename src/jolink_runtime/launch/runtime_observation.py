@@ -36,7 +36,7 @@ def status_summary(payload: dict[str, Any]) -> dict[str, Any]:
     ))
     if isinstance(payload.get("readiness"), dict):
         result["readiness"] = _select(payload["readiness"], (
-            "type", "host", "port", "verified", "last_result",
+            "type", "host", "port", "verified", "last_result", "url", "expected_status", "last_checked_at",
         ))
     if isinstance(payload.get("build"), dict):
         result["build"] = _select(payload["build"], (
@@ -87,12 +87,24 @@ def runtime_logs(runtime: Any, action: RuntimeAction) -> RuntimeResult:
         try:
             if directory is None:
                 raise FileNotFoundError("No project build log is available")
-            data = read_build_log(directory / "build.log", action.tail, runtime._redact_build_log_line)
-        except OSError as error:
+            path = directory / "build.log"
+            data = runtime._log.cursors.read(
+                path, source="build", tail=action.tail, cursor=getattr(action, "cursor", None),
+                encoding=locale.getencoding(), limit=32 * 1024,
+                redact=runtime._redact_build_log_line,
+                initial=lambda: read_build_log(path, action.tail, runtime._redact_build_log_line))
+        except (OSError, ValueError) as error:
             return RuntimeResult(ok=False, error=str(error), data={"error_code": "BUILD_LOG_UNAVAILABLE"})
         data["source"] = "build"
     else:
-        data = runtime._log.tail(action.tail)
+        if runtime._log.path is None:
+            return RuntimeResult(ok=False, error="No log file created")
+        try:
+            data = runtime._log.cursors.read(
+                runtime._log.path, source="application", tail=action.tail,
+                cursor=getattr(action, "cursor", None), initial=lambda: runtime._log.tail(action.tail))
+        except (OSError, ValueError) as error:
+            return RuntimeResult(ok=False, error=str(error), data={"error_code": "LOG_CURSOR_UNAVAILABLE"})
     if "error" in data:
         return RuntimeResult(ok=False, error=data["error"])
     return RuntimeResult(ok=True, data=data)

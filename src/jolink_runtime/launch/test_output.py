@@ -21,7 +21,7 @@ class TestOutputLog:
     encoding: str = field(default_factory=locale.getencoding)
 
 
-def read_test_output(logs: Sequence[TestOutputLog]) -> dict:
+def read_test_output(logs: Sequence[TestOutputLog], *, completed: bool = False) -> dict:
     if not logs:
         return {}
     # adapters.java exports JavaRuntime eagerly; avoid a launch -> adapter import cycle.
@@ -49,6 +49,7 @@ def read_test_output(logs: Sequence[TestOutputLog]) -> dict:
             )
         except FileNotFoundError:
             # A live group is registered before its log file is created.
+            unavailable |= completed
             continue
         except OSError:
             unavailable = True

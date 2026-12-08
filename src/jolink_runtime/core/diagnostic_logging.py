@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import logging.handlers
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,35 @@ _state: dict[str, Any] = {
     "log_file": None,
     "error_type": None,
 }
+
+
+_BUILD_LOG_SECRET = re.compile(
+    r"(?i)(password|passwd|token|secret|authorization|cookie|credential|"
+    r"api[_-]?key|access[_-]?key|private[_-]?key)"
+)
+_BUILD_LOG_USERINFO = re.compile(r"(://)([^/@\s]+)@")
+_BUILD_LOG_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def redact_diagnostic_line(line: str) -> str:
+    clean = _BUILD_LOG_ANSI.sub("", line)
+    if _BUILD_LOG_SECRET.search(clean):
+        return "<redacted sensitive build log line>"
+    return _BUILD_LOG_USERINFO.sub(r"\1<redacted>@", clean)
+
+
+def stderr_tail(path: Path) -> list[str]:
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - 8192))
+            raw = stream.read(8192)
+    except OSError:
+        return []
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if size > 8192:
+        lines = lines[1:]  # The omitted prefix may contain a secret label.
+    return [redact_diagnostic_line(line)[:512] for line in lines[-12:]]
 
 
 def diagnostic_log_level() -> int:

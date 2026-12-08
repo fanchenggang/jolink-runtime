@@ -48,9 +48,23 @@ final class TestModuleSelection {
         }
         String code = "FAST_TEST_MODULE_AMBIGUOUS";
         StringBuilder error = new StringBuilder(code);
+        StringBuilder roots = new StringBuilder("{");
         for (MavenProject project : matches.isEmpty() ? modules : matches) {
+            if (roots.length() > 1) roots.append(',');
+            ExportBuildWorldMojo.quote(roots, project.getBasedir().getCanonicalPath());
+            roots.append(":[");
+            boolean first = true;
+            for (String root : project.getTestCompileSourceRoots()) {
+                File source = new File(root);
+                if (!source.isAbsolute()) source = new File(project.getBasedir(), root);
+                if (!first) roots.append(',');
+                ExportBuildWorldMojo.quote(roots, source.getCanonicalPath());
+                first = false;
+            }
+            roots.append(']');
             error.append('\n').append(project.getBasedir().getCanonicalPath());
         }
+        Files.write(output.resolve("selection-roots.json"), roots.append('}').toString().getBytes(StandardCharsets.UTF_8));
         Files.write(output.resolve("selection-error.txt"), error.toString().getBytes(StandardCharsets.UTF_8));
         throw new MojoExecutionException("Select test classes from one Maven module, or specify its project_path.");
     }

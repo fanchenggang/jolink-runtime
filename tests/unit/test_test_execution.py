@@ -234,3 +234,19 @@ def test_groups_share_timeout_and_aggregate_failures(project, monkeypatch):
         and not result.passed
     )
     assert ids == ["unit", "it"]
+
+
+def test_selector_batches_do_not_restart_execution_timeout(project, monkeypatch):
+    calls = []
+    ticks = iter([100, 100, 101.1])
+    monkeypatch.setattr("jolink_runtime.launch.test_execution.time.monotonic", lambda: next(ticks))
+    attempt = SimpleNamespace(tests=tuple(f"example.Test#method{i}" for i in range(65)),
+        output_logs=(), timeout_seconds=1, owner=object(), require_not_cancelled=lambda: None)
+    def run(**arguments):
+        calls.append(arguments)
+        return object()
+    with pytest.raises(FastTestError) as failed:
+        run_test_executions(SimpleNamespace(run=run), project, attempt, project.module_root / "run")
+    assert failed.value.error_code == "TEST_TIMEOUT"
+    assert len(calls) == 1 and len(calls[0]["selectors"]) == 64
+    assert calls[0]["timeout_seconds"] == 1

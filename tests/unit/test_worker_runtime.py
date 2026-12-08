@@ -115,6 +115,33 @@ def test_enterprise_worker_jdk_override_does_not_download(tmp_path, monkeypatch)
     assert worker_runtime.os.environ["JAVA_HOME"] == "project-build-jdk"
 
 
+@pytest.mark.parametrize(
+    ("build_platform", "key"),
+    [("win-amd64", "Windows-x86_64"), ("win-arm64", "Windows-arm64")],
+)
+def test_windows_empty_machine_uses_interpreter_platform(tmp_path, monkeypatch, build_platform, key):
+    monkeypatch.delenv("JOLINK_WORKER_JAVA_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(worker_runtime.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(worker_runtime.platform, "machine", lambda: "")
+    monkeypatch.setattr(worker_runtime.sysconfig, "get_platform", lambda: build_platform)
+    lock = json.loads(Path(worker_runtime.__file__).with_name("worker-runtime.json").read_text())
+    home = tmp_path / ".cache/jolink-runtime/runtimes" / ("temurin-" + lock["version"]) / key / ("jdk-" + lock["version"])
+    (home / "bin").mkdir(parents=True)
+    (home / "bin/java.exe").write_bytes(b"java")
+    assert managed_worker_java_home() == home
+
+
+@pytest.mark.parametrize("build_platform", ["win32", "unknown"])
+def test_windows_unsupported_interpreter_is_not_guessed(tmp_path, monkeypatch, build_platform):
+    monkeypatch.delenv("JOLINK_WORKER_JAVA_HOME", raising=False)
+    monkeypatch.setattr(worker_runtime.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(worker_runtime.platform, "machine", lambda: "")
+    monkeypatch.setattr(worker_runtime.sysconfig, "get_platform", lambda: build_platform)
+    with pytest.raises(WorkerRuntimeError, match="No bundled Worker JDK"):
+        managed_worker_java_home()
+
+
 def test_bad_archive_is_not_published(tmp_path, monkeypatch):
     monkeypatch.delenv("JOLINK_WORKER_JAVA_HOME", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)

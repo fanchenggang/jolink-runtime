@@ -130,9 +130,10 @@ test {{ systemProperty 'expected','A' }}
         idea = root / ".idea/workspace.xml"
         xml = ET.parse(idea)
         general = xml.getroot().find(".//MavenGeneralSettings")
-        ET.SubElement(
-            general, "option", name="userSettingsFile", value=str(settings_file)
-        )
+        option = general.find("option[@name='userSettingsFile']")
+        if option is None:
+            option = ET.SubElement(general, "option", name="userSettingsFile")
+        option.set("value", str(settings_file))
         xml.write(idea, encoding="unicode")
     return root, app, config, source, port
 

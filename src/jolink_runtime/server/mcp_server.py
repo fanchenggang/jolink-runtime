@@ -18,6 +18,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 from mcp.server.lowlevel import Server
 
+from ..transport.process_observer import trace_operation
 from .. import __version__
 from ..core.dispatcher import Dispatcher, runtime_operation
 from ..core.json_values import json_values
@@ -466,6 +467,14 @@ def _normalize_mcp_payload(
     return payload
 
 
+def _pending_task_hint(payload, identifiers):
+    for key in ("test_run_id", "reload_id", "attempt_id"):
+        if identifiers.get(key):
+            return {**payload, "next_action": {"tool": "java_status", "arguments": {
+                "action": "wait", key: identifiers[key], "timeout": 30}}, "suggested_next_step": WAIT_NEXT_STEP}
+    return payload
+
+
 class RuntimeMCPBoundary:
     """Serialize MCP calls and adapt Dispatcher dictionaries to MCP results."""
 
@@ -551,10 +560,16 @@ class RuntimeMCPBoundary:
         accepted = schema["properties"].keys() if schema else args.keys()
         if name == "java_fast_test" and args.get("action") in ("result", "cancel"):
             accepted = {"action", "test_run_id"}
+            if args.get("action") == "result":
+                accepted |= {"offset", "limit"}
         ignored = sorted(set(args) - accepted)
         for key in ignored:
             args.pop(key)
         result = await self._call_tool(name, args, request_id=request_id)
+        if name == "java_fast_test" and result.structuredContent:
+            run_id = result.structuredContent.get("test_run_id")
+            if run_id:
+                trace_operation(name, args.get("action", "run"), run_id)
         if not ignored:
             return result
         payload = dict(result.structuredContent or {})
@@ -589,8 +604,25 @@ class RuntimeMCPBoundary:
             )
 
         operation = runtime_operation(name, args)
+        trace_operation(name, args.get("action", operation), args.get("test_run_id"))
+        if name == "java_status" and operation == "wait":
+            try:
+                async with self._call_lock:
+                    waiter = self.dispatcher.task_waiter(args, session_key=self.session_key)
+                deadline = time.monotonic() + float(args.get("timeout", 30))
+                pending = await anyio.to_thread.run_sync(waiter.pending)
+                while pending and not self._closing and time.monotonic() < deadline:
+                    await anyio.sleep(min(.1, max(0, deadline - time.monotonic())))
+                    pending = await anyio.to_thread.run_sync(waiter.pending)
+                async with self._call_lock:
+                    payload = await anyio.to_thread.run_sync(waiter.result)
+                if pending and payload.get("ok") is not False:
+                    payload = _pending_task_hint(payload, args)
+                return _call_tool_result({**payload, "task_pending": pending})
+            except Exception as error:
+                return _call_tool_result({"ok": False, "error_code": getattr(error, "error_code", "TASK_NOT_FOUND"), "error": str(error)})
         wait_for_application = (
-            name in {"java_application", "java_fast_test"} and operation in {"run", "restart", "test"}
+            name in {"java_application", "java_fast_test"} and operation in {"run", "restart", "test", "rerun_failed", "discover", "run_grouped"}
         )
 
         if (
@@ -606,7 +638,7 @@ class RuntimeMCPBoundary:
                 "wait_mode='blocking' or 'arm'.",
             ))
 
-        if _is_debugger_tool(name) and args.get("action") == "wait_event":
+        if _is_debugger_tool(name) and args.get("action") in {"wait_event", "step"}:
             return await self._route_wait_event(
                 name,
                 args,
@@ -705,7 +737,7 @@ class RuntimeMCPBoundary:
                 async with self._call_lock:
                     payload = await anyio.to_thread.run_sync(application_wait.result)
                 if pending and payload.get("ok") is not False:
-                    payload["suggested_next_step"] = WAIT_NEXT_STEP
+                    payload = _pending_task_hint(payload, payload)
         except (TypeError, ValueError) as error:
             payload = _argument_parsing_error_payload(error)
         except Exception as error:
@@ -930,7 +962,7 @@ class RuntimeMCPBoundary:
             )
             suspension_id = payload.get("suspension_id")
             has_suspension = bool(
-                payload.get("ok") is True
+                payload.get("valid_while_suspended", True) is not False
                 and isinstance(suspension_id, str)
                 and suspension_id
             )

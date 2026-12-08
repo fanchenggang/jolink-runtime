@@ -22,6 +22,12 @@ def direct_restart_action(action: RuntimeAction, previous, process) -> RuntimeAc
     ready_port = (
         action.ready_port or getattr(process, "ready_port", 0) or selected.ready_port
     )
+    if "ready_http" in getattr(action, "_launch_overrides", ()):
+        selected.ready_http = action.ready_http
+    http = getattr(selected, "ready_http", None)
+    if http:
+        from .http_readiness import parse_ready_http
+        selected.ready_http, ready_port = parse_ready_http(http, action.ready_port)
     wait_timeout = (
         action.startup_wait_timeout_seconds
         if action.startup_wait_timeout_provided

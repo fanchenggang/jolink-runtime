@@ -75,6 +75,9 @@ def parse_runtime_action(arguments: dict[str, Any]) -> RuntimeAction:
         timeout=float(arguments.get("timeout", 30)),
         suspension_id=arguments.get("suspension_id", ""),
     )
+    for name in ("condition", "hit_count", "step_mode", "step_excludes"):
+        if name in arguments:
+            setattr(action, name, arguments[name])
     if "expression" in arguments:
         action.expression = arguments["expression"]
     if "source_files" in arguments:
@@ -87,12 +90,14 @@ def parse_runtime_action(arguments: dict[str, Any]) -> RuntimeAction:
         action.java_home = arguments["java_home"]
     if action.action == "restart":
         action._launch_overrides = tuple(
-            name for name in ("app_args", "vm_args", "jdwp_port", "ready_port") if name in arguments
+            name for name in ("app_args", "vm_args", "jdwp_port", "ready_port", "ready_http") if name in arguments
         )
     if action.action == "test" and "project_path" in arguments:
         action.project_path = arguments.get("project_path")
     if "tests" in arguments:
         action.tests = arguments.get("tests")
+    if "execution_timeout" in arguments:
+        action.execution_timeout = arguments["execution_timeout"]
     if action.action == "test" and "build_system" in arguments:
         action.build_system = arguments.get("build_system")
     if action.action == "test":
@@ -105,8 +110,13 @@ def parse_runtime_action(arguments: dict[str, Any]) -> RuntimeAction:
         action._product_status = True
     if action.action == "logs":
         action.log_source = arguments.get("source", "application")
+        if "cursor" in arguments:
+            action.cursor = arguments["cursor"]
+    from ..launch.http_readiness import parse_ready_http
+    ready_http, ready_port = parse_ready_http(arguments.get("ready_http"), int(arguments.get("ready_port", 0)))
+    action.ready_http = ready_http
     action.configure_startup_readiness(
-        ready_port=int(arguments.get("ready_port", 0)),
+        ready_port=ready_port,
         wait_timeout_seconds=(
             0 if arguments.get("_mcp_background_launch") else min(action.timeout, 30)
         ),
@@ -230,6 +240,12 @@ def parse_project_launch_request(
         if name in arguments and (not isinstance(arguments[name], list)
                                   or not all(isinstance(value, str) for value in arguments[name])):
             raise ProjectLaunchArgumentError(argument=name, message=f"{name} must be an array of strings.")
+    from ..launch.http_readiness import parse_ready_http
+    ready_port = int(arguments.get("ready_port", 0))
+    try:
+        ready_http, ready_port = parse_ready_http(arguments.get("ready_http"), ready_port)
+    except ValueError as error:
+        raise ProjectLaunchArgumentError(argument="ready_http", message=str(error)) from error
     return ProjectLaunchRequest(
         project_path=Path(raw_project_path).expanduser().resolve(strict=False),
         launch_name=(
@@ -238,7 +254,8 @@ def parse_project_launch_request(
             else None
         ),
         jdwp_port=int(arguments.get("jdwp_port", 5005)),
-        ready_port=int(arguments.get("ready_port", 0)),
+        ready_port=ready_port,
+        ready_http=ready_http,
         startup_wait_timeout_seconds=min(float(arguments.get("timeout", 30)), 30),
         build_system=build_system,
         main_class=arguments.get("main_class"),
@@ -281,7 +298,9 @@ _APPLICATION_OPERATIONS = {
         "launch": "run", "attach": "attach",
         "restart": "restart", "stop": "stop", "detach": "detach",
     },
-    "java_fast_test": {"run": "test", "cancel": "cancel_test", "result": "test_result"},
+    "java_fast_test": {"run": "test", "cancel": "cancel_test", "result": "test_result",
+                       "run_grouped": "run_grouped", "compare": "compare", "comparison_record": "comparison_record",
+                       "history": "history", "rerun_failed": "rerun_failed", "discover": "discover"},
 }
 
 
@@ -303,7 +322,8 @@ class Dispatcher:
         from ..launch.application_wait import ApplicationWait, application_waiter
 
         waiter = application_waiter(
-            self.sessions.get_runtime(session_key), "launch" if action == "run" else action, payload
+            self.sessions.get_runtime(session_key),
+            "launch" if action == "run" else "test" if action in {"rerun_failed", "discover", "run_grouped"} else action, payload
         )
         if waiter is None:
             return None
@@ -311,6 +331,10 @@ class Dispatcher:
             pending=waiter.pending,
             result=lambda: _product_application_payload(waiter.result()),
         )
+
+    def task_waiter(self, arguments, *, session_key="default"):
+        from ..launch.task_wait import task_waiter
+        return task_waiter(self.sessions.get_runtime(session_key), arguments)
 
     def dispatch(
         self,
@@ -322,6 +346,10 @@ class Dispatcher:
     ) -> dict[str, Any]:
         """Dispatch a migrated tool call and return its parsed JSON object."""
         args = dict(arguments or {})
+        if tool_name == "java_fast_test" and ("test_file" in args or args.get("action") in {"history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record"}
+                or args.get("action") == "result" and ("offset" in args or "limit" in args)):
+            from ..launch.test_operations import dispatch_test_operation
+            return dispatch_test_operation(self.sessions.get_runtime(session_key)._fast_tests, args)
         if tool_name in _APPLICATION_OPERATIONS:
             args["action"] = runtime_operation(tool_name, args)
             if not args["action"]:
@@ -382,8 +410,8 @@ class Dispatcher:
     ) -> dict[str, Any]:
         """Run one Java Runtime action with the established handler semantics."""
         started_at = time.monotonic()
-        action = parse_runtime_action(arguments)
         try:
+            action = parse_runtime_action(arguments)
             project_request = parse_project_launch_request(arguments)
         except ProjectLaunchArgumentError as error:
             return dict(error.payload)
@@ -422,6 +450,7 @@ class Dispatcher:
             "breakpoint": runtime.breakpoint,
             "exception": runtime.exception,
             "wait_event": runtime.wait_event,
+            "step": getattr(runtime, "step", None),
             "wait_breakpoint": runtime.wait_breakpoint,
             "threads": runtime.threads,
             "stack": runtime.stack,
@@ -460,8 +489,8 @@ class Dispatcher:
                     else runtime.restart_project
                 )
                 result = project_handler(action, project_request)
-            elif action.action == "wait_event" and wait_control is not None:
-                result = runtime.wait_event(action, wait_control=wait_control)
+            elif action.action in {"wait_event", "step"} and wait_control is not None:
+                result = handler(action, wait_control=wait_control)
             else:
                 result = handler(action)
             data = result.data or {}

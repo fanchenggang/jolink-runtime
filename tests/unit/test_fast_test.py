@@ -184,6 +184,27 @@ def test_gradle_freshness_tracks_optional_configuration_and_environment(
     )
 
 
+def test_framework_markers_reuse_jar_index_and_follow_replacement(tmp_path, monkeypatch):
+    import zipfile
+    jar = tmp_path / "framework.jar"
+    with zipfile.ZipFile(jar, "w") as archive:
+        archive.writestr("org/junit/runner/JUnitCore.class", b"")
+    opened = []
+    original = zipfile.ZipFile
+    def observe(*args, **kwargs):
+        opened.append(args[0])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(zipfile, "ZipFile", observe)
+    assert detect_test_framework((jar,)) == "junit4"
+    assert detect_test_framework((jar,)) == "junit4"
+    assert opened == [jar]
+    with original(jar, "w") as archive:
+        archive.writestr("example/Replacement.class", b"different")
+    with pytest.raises(FastTestError):
+        detect_test_framework((jar,))
+    assert opened == [jar, jar]
+
+
 def test_framework_detection_uses_project_runtime_classes(
     tmp_path: Path,
 ) -> None:
@@ -455,7 +476,7 @@ def test_fast_test_accepts_shared_test_compile_source_target_encoding() -> None:
 
 def test_fast_test_schema_exposes_independent_test_intent() -> None:
     actions = JAVA_FAST_TEST_INPUT_SCHEMA["properties"]["action"]["enum"]
-    assert actions == ["run", "cancel", "result"]
+    assert actions == ["run", "cancel", "result", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record"]
     assert "test" not in JAVA_APPLICATION_INPUT_SCHEMA["properties"]["action"]["enum"]
     assert "tests" not in JAVA_APPLICATION_INPUT_SCHEMA["properties"]
     assert "tests" in JAVA_FAST_TEST_INPUT_SCHEMA["properties"]

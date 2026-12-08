@@ -67,11 +67,13 @@ from .maven import (
 from .toolchain import (
     JavaToolchainCandidate,
     JavaToolchainResolver,
+    probe_java_candidates,
+    unavailable_java_context,
     MavenToolCandidate,
     MavenToolResolver,
 )
 from .test_build_world import build_input_manifest
-from .build_environment import apply_build_preferences, maven_local_repository
+from .build_environment import MissingBuildJdk, apply_build_preferences, maven_local_repository
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,7 @@ class ProjectLaunchRequest:
     jdwp_port: int
     ready_port: int
     startup_wait_timeout_seconds: float
+    ready_http: dict | None = None
     build_system: str = ""
     main_class: str | None = None
     java_home: Path | None = None
@@ -215,12 +218,6 @@ class ProjectLaunchPipeline:
         context.set_intent(imported.intent)
         context.transition(LaunchPhase.RESOLVING_BUILD)
 
-        preferences = apply_build_preferences(
-            self._idea_environment.import_preferences(request.project_path),
-            build_java_home=request.build_java_home,
-            maven_home=request.maven_home, maven_settings=request.maven_settings,
-        )
-        preferences_identity = preferences.cache_values()
         has_maven = (request.project_path / "pom.xml").is_file()
         has_gradle = gradle_build_root(request.project_path) is not None
         if has_maven and has_gradle and not request.build_system:
@@ -239,6 +236,19 @@ class ProjectLaunchPipeline:
                 "BUILD_SYSTEM_NOT_FOUND", "The selected build system is not present.",
                 retryable=True, suggested_next_step="Check project_path and build_system.",
             )
+        try:
+            preferences = apply_build_preferences(
+                self._idea_environment.import_for_build(request.project_path, build_system),
+                build_java_home=request.build_java_home,
+                maven_home=request.maven_home, maven_settings=request.maven_settings,
+            )
+        except MissingBuildJdk as error:
+            raise LaunchPipelineFailure(
+                LaunchErrorCode.JAVA_TOOLCHAIN_NOT_FOUND, str(error), retryable=True,
+                suggested_next_step="Correct build_java_home and retry the original application launch.",
+                context={"toolchain_role": "build", **error.details("build_java_home")},
+            ) from error
+        preferences_identity = preferences.cache_values()
         cached = self._launch_cache.load(
             project_root=request.project_path,
             intent=imported.intent,
@@ -340,6 +350,7 @@ class ProjectLaunchPipeline:
             preferences=preferences,
             explicit_reference=None,
             for_build=True,
+            explicit_option="build_java_home" if request.build_java_home else None,
             cwd=workspace.build_root,
             build_log=build_log,
         )
@@ -351,10 +362,13 @@ class ProjectLaunchPipeline:
             build_log=build_log,
             explicit_home=request.maven_home,
         )
-        prepared = self._prepare_maven_probe(
-            context, request, imported.intent, preferences, workspace, module,
-            build_jdk, maven, attempt_directory, build_log,
-        )
+        try:
+            prepared = self._prepare_maven_probe(
+                context, request, imported.intent, preferences, workspace, module,
+                build_jdk, maven, attempt_directory, build_log,
+            )
+        except MavenResolutionError as error:
+            raise self._maven_failure(error) from error
         return self._stabilize(replace(
             prepared,
             warnings=tuple(dict.fromkeys((*imported.warnings, *preferences.warnings,
@@ -425,7 +439,7 @@ class ProjectLaunchPipeline:
             worker_max_heap_mb=max(m["worker_max_heap_mb"] for m in modules),
             skipped_compiler_checks=skipped_compiler_checks(modules),
             skipped_build_steps=skipped_preparation_steps(modules),
-            modules=modules if len(modules) > 1 or target.get("source_patterns") else ())
+            modules=modules if len(modules) > 1 or target.get("source_patterns") or target.get("processor_entries") or target.get("lombok_entries") else ())
         runtime_jdk = self._select_runtime_java(
             context, intent, preferences, plan, build_jdk, log,
         )
@@ -576,6 +590,7 @@ class ProjectLaunchPipeline:
             preferences=preferences,
             explicit_reference=None,
             for_build=True,
+            explicit_option="build_java_home" if request.build_java_home else None,
             cwd=project,
             build_log=build_log,
         )
@@ -854,6 +869,7 @@ class ProjectLaunchPipeline:
         cwd: Path,
         build_log: Path,
         already_probed: JavaToolchainCandidate | None = None,
+        explicit_option: str | None = None,
     ) -> JavaToolchainCandidate:
         candidates = self._java.candidates(
             preferences=preferences,
@@ -867,55 +883,12 @@ class ProjectLaunchPipeline:
             and (not for_build or already_probed.has_compiler)
         ):
             return replace(already_probed, source=candidates[0].source)
-        for candidate in candidates:
-            if not candidate.has_runtime:
-                continue
-            if for_build and not candidate.has_compiler:
-                continue
-            log_offset = self._file_size(build_log)
-            result = context.run_operation(
-                self._java.probe_spec(
-                    candidate,
-                    cwd=cwd,
-                    output_capture=build_log,
-                    operation_name=(
-                        "build_java_probe" if for_build else "runtime_java_probe"
-                    ),
-                )
-            )
-            if result.succeeded:
-                detected_major = (
-                    self._read_probed_java_major(
-                        build_log,
-                        offset=log_offset,
-                    )
-                    or candidate.major_version
-                )
-                detected_compiler_major: int | None = None
-                if for_build:
-                    compiler_log_offset = self._file_size(build_log)
-                    compiler_result = context.run_operation(
-                        self._java.compiler_probe_spec(
-                            candidate,
-                            cwd=cwd,
-                            output_capture=build_log,
-                            operation_name="build_javac_probe",
-                        )
-                    )
-                    if not compiler_result.succeeded:
-                        continue
-                    detected_compiler_major = (
-                        self._read_probed_javac_major(
-                            build_log,
-                            offset=compiler_log_offset,
-                        )
-                        or candidate.compiler_major_version
-                    )
-                return replace(
-                    candidate,
-                    detected_major_version=detected_major,
-                    detected_compiler_major_version=(detected_compiler_major),
-                )
+        selected, rejected = probe_java_candidates(
+            self._java, candidates, cwd=cwd, log=build_log, run_operation=context.run_operation,
+            for_build=for_build, operation_prefix="build" if for_build else "runtime",
+        )
+        if selected is not None:
+            return selected
         role = "build" if for_build else "runtime"
         raise LaunchPipelineFailure(
             LaunchErrorCode.JAVA_TOOLCHAIN_NOT_FOUND,
@@ -923,59 +896,19 @@ class ProjectLaunchPipeline:
             retryable=True,
             suggested_next_step=(
                 "Configure the referenced IDEA JDK on this machine, or "
-                "supply java_home for the application. JAVA_HOME/PATH selects "
+                "supply build_java_home for the build and java_home for the application. JAVA_HOME/PATH selects "
                 "the build JDK when IDEA has not configured one."
             ),
             context={
                 "toolchain_role": role,
-                "configured_reference": (
-                    preferences.maven_runner_jdk_name
-                    if for_build
-                    else (explicit_reference or preferences.project_jdk_name)
+                **unavailable_java_context(
+                    rejected,
+                    (preferences.maven_runner_jdk_name or preferences.project_jdk_name) if for_build
+                    else (explicit_reference or preferences.project_jdk_name),
+                    explicit_option=explicit_option,
                 ),
             },
         )
-
-    @staticmethod
-    def _file_size(path: Path) -> int:
-        try:
-            return path.stat().st_size
-        except OSError:
-            return 0
-
-    @staticmethod
-    def _read_probed_java_major(
-        path: Path,
-        *,
-        offset: int,
-    ) -> int | None:
-        try:
-            with path.open("rb") as stream:
-                stream.seek(max(0, offset))
-                output = stream.read(64 * 1024).decode(
-                    "utf-8",
-                    errors="replace",
-                )
-        except OSError:
-            return None
-        return JavaToolchainCandidate.parse_major_version_output(output)
-
-    @staticmethod
-    def _read_probed_javac_major(
-        path: Path,
-        *,
-        offset: int,
-    ) -> int | None:
-        try:
-            with path.open("rb") as stream:
-                stream.seek(max(0, offset))
-                output = stream.read(64 * 1024).decode(
-                    "utf-8",
-                    errors="replace",
-                )
-        except OSError:
-            return None
-        return JavaToolchainCandidate.parse_compiler_major_version_output(output)
 
     def _select_maven(
         self,

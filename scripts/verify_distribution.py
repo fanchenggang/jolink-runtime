@@ -200,7 +200,7 @@ async def call_payload(
         action = arguments["action"]
         if action in {"launch", "attach", "restart", "stop", "detach"}:
             tool = "java_application"
-        elif action in {"status", "logs", "processes"}:
+        elif action in {"status", "logs", "processes", "wait"}:
             tool = "java_status"
         else:
             tool = "java_debugger"
@@ -448,15 +448,19 @@ async def verify_project_flow(session: ClientSession, directory: Path) -> None:
     async def status():
         return assert_ok(await call_payload(session, {"action": "status"}))
 
-    async def test():
+    async def finish_test(result):
+        with anyio.fail_after(300):
+            while result.get("status") in {"starting", "bootstrapping", "compiling", "running"}:
+                result = await call_payload(session, {"action": "wait", "test_run_id": result["test_run_id"]}, tool="java_status")
+        return assert_ok(await call_payload(session, {"action": "result", "test_run_id": result["test_run_id"]}, tool="java_fast_test"))
+
+    async def test(passed=True):
         result = assert_ok(await call_payload(session, {
             "action": "run", "project_path": str(project), "tests": ["example.ReplyTest"],
         }, tool="java_fast_test"))
-        with anyio.fail_after(300):
-            while result.get("status") in {"starting", "bootstrapping", "compiling", "running"}:
-                await anyio.sleep(0.2)
-                result = (await status())["fast_test"]
-        assert result.get("ok") and result.get("passed") and result["tests"] == 1, result
+        result = await finish_test(result)
+        assert result.get("passed") is passed and result["tests"] == 1, result
+        return result
 
     async def restart(**arguments):
         result = assert_ok(await call_payload(session, {"action": "restart", **arguments}))
@@ -476,6 +480,7 @@ async def verify_project_flow(session: ClientSession, directory: Path) -> None:
         assert_ok(await call_payload(session, {
             "action": "launch", "project_path": str(project), "launch_name": "Distribution",
             "ready_port": port, "jdwp_port": reserve_local_port(),
+            "ready_http": {"url": f"http://127.0.0.1:{port}/"},
         }))
         with anyio.fail_after(300):
             while True:
@@ -487,6 +492,14 @@ async def verify_project_flow(session: ClientSession, directory: Path) -> None:
         pid = state["pid"]
         assert await anyio.to_thread.run_sync(http_value, port) == "before"
         await test()
+        discovered = await finish_test(assert_ok(await call_payload(session, {
+            "action": "discover", "project_path": str(project), "class_name": "ReplyTest",
+        }, tool="java_fast_test")))
+        assert discovered["discovered_tests"][0]["selector"] == "example.ReplyTest#value", discovered
+        history = assert_ok(await call_payload(session, {"action": "history"}, tool="java_fast_test"))
+        assert len(history["runs"]) == 2, history
+        logs = assert_ok(await call_payload(session, {"action": "logs"}, tool="java_status"))
+        assert_ok(await call_payload(session, {"action": "logs", "cursor": logs["next_cursor"]}, tool="java_status"))
         source.write_text(source.read_text(encoding="utf-8").replace('"before"', '"after"'), encoding="utf-8")
         applied = await restart()
         assert applied["apply_method"] == "hotswap", applied
@@ -494,9 +507,13 @@ async def verify_project_flow(session: ClientSession, directory: Path) -> None:
         applied = await restart(hotswap=False)
         assert applied["apply_method"] == "restart", applied
         assert (await status())["pid"] != pid
+        failed = await test(passed=False)
         test_source = project / "src/test/java/example/ReplyTest.java"
         test_source.write_text(test_source.read_text(encoding="utf-8").replace('"before"', '"after"'), encoding="utf-8")
-        await test()
+        rerun = await finish_test(assert_ok(await call_payload(session, {
+            "action": "rerun_failed", "test_run_id": failed["test_run_id"],
+        }, tool="java_fast_test")))
+        assert rerun["passed"] and rerun["tests"] == 1 and rerun["rerun_of"] == failed["test_run_id"], rerun
     finally:
         assert_ok(await call_payload(session, {"action": "stop"}))
 
@@ -633,6 +650,9 @@ def main() -> None:
             "project_hotswap_http",
             "project_restart_http",
             "java_fast_test_before_and_after_edit",
+            "test_discovery_history_rerun_wait",
+            "http_readiness",
+            "log_cursor",
             "status",
             "wait",
             "resume",

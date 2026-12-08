@@ -30,6 +30,7 @@ def compilation_modules(modules):
         "output_directory", "test_output_directory", "classpath", "test_classpath",
         "source_encoding", "source_level", "target_java_home", "method_parameters",
         "processor_entries", "processor_names", "processor_options", "lombok_entries", "test_compiler",
+        "generated_source_directory",
     }
     return tuple(
         {
@@ -124,6 +125,16 @@ class ModuleCompileSession(PersistentJdtCompileSession):
                 self._outputs[str(Path(module["test_output_directory"]))] = (
                     destination / "test-bin"
                 )
+        from .processor_inputs import ProcessorInputs
+        self._processor_inputs = ProcessorInputs(tuple({
+            "module_root": module["module_root"], "name": module["name"],
+            "scope": module.get("scope", "main"), "source_roots": module["source_roots"],
+        } for module in self.projects))
+        self._lombok.generated_roots = tuple({
+            "private": self.private_project / module["name"] / ".apt_generated",
+            "original": Path(module["generated_source_directory"]),
+            "roots": tuple(Path(p) for p in module["source_roots"]), "name": module["name"],
+        } for module in self.projects if module.get("generated_source_directory") and module.get("lombok_entries"))
 
     def _materialize_sources(self):
         for source, baseline, destination, encoding in self._source_locations():

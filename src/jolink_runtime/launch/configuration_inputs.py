@@ -2,11 +2,13 @@
 
 import hashlib
 import re
+import stat as stat_types
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from .maven_reactor import maven_build_root
 from .source_selection import SourceSelection
+from .file_scan import scan_files
 
 
 def maven_environment_references(paths):
@@ -91,20 +93,22 @@ def configuration_file_stamps(paths):
 def preparation_stamps(paths, roots=(), resource_sets=()):
     """Stat generator inputs and selected resources without reading file contents."""
     result = {}
-    for path in expand_configuration_inputs(dict.fromkeys(paths)):
+    for value in dict.fromkeys(paths):
+        path = Path(value)
         try:
-            stat = path.stat()
-            result[str(path)] = (
-                [stat.st_mtime_ns, stat.st_size] if path.is_file() else "directory"
-            )
+            metadata = path.stat()
+            directory = stat_types.S_ISDIR(metadata.st_mode)
+            result[str(path)] = "directory" if directory else [metadata.st_mtime_ns, metadata.st_size]
+            if directory:
+                for child, metadata in scan_files(path):
+                    result[str(child)] = [metadata.st_mtime_ns, metadata.st_size]
         except FileNotFoundError:
             result[str(path)] = "missing"
     result.update({"root:" + str(path): Path(path).is_dir() for path in roots})
     for resource in resource_sets:
         root = Path(resource["directory"])
         selection = SourceSelection(resource)
-        for path in root.rglob("*"):
-            if selection.accepts(path.relative_to(root).as_posix()) and path.is_file():
-                stat = path.stat()
-                result[str(path)] = [stat.st_mtime_ns, stat.st_size]
+        for path, metadata in scan_files(root):
+            if selection.accepts(path.relative_to(root).as_posix()):
+                result[str(path)] = [metadata.st_mtime_ns, metadata.st_size]
     return result

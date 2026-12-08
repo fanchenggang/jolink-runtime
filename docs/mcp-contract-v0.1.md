@@ -27,8 +27,8 @@ arguments normally. If any were removed, the response includes
 absent. The annotation applies to this call only, including error/early-return
 responses, and does not alter a retained test result or debugger event.
 
-For `java_fast_test` actions `result` and `cancel`, only `action` and `test_run_id`
-are consumed. Leftover run arguments such as `project_path`, `tests`, JDK settings
+For `java_fast_test` actions `result` and `cancel`, `action` and `test_run_id`
+are consumed; `result` additionally accepts discovery pagination `offset` and `limit`. Leftover run arguments such as `project_path`, `tests`, JDK settings
 and `timeout` are removed before validation and listed in the same annotation.
 They cannot select a different project/test, start a new run, or bypass ID lookup.
 
@@ -41,10 +41,14 @@ performs it before sending a request, is outside this server-side tolerance.
 ### Tool surface
 
 - `java_application`: `launch`, `attach`, `restart`, `stop`, `detach`
-- `java_fast_test`: optional `action=run` (default), `action=cancel`, `action=result`
-- `java_status`: `processes`, `status`, `logs`
+- `java_fast_test`: `run` (default), `cancel`, `result`, `discover`, `history`, `rerun_failed`, `run_grouped`, `comparison_record`, `compare`
+- `java_status`: `processes`, `status`, `logs`, `wait`
 - `java_debugger`: `breakpoint`, `exception`, `wait_event`, `threads`,
-  `stack`, `variables`, `evaluate`, `resume`, `cleanup_debug_state`
+  `stack`, `variables`, `evaluate`, `step`, `resume`, `cleanup_debug_state`
+
+See [enhancements.zh-CN.md](enhancements.zh-CN.md) for unreleased discovery/history/reruns,
+execution deadlines, cursors/task waits, processor inputs, HTTP readiness, conditional
+breakpoints, stepping and deferred class loading.
 
 ### Java expression evaluation (unreleased first version)
 
@@ -164,8 +168,8 @@ The count covers distinct compiled units across bootstrap and subsequent increme
 builds in this attempt; a later no-op does not reset it. `compile_ms` includes the
 bootstrap's compilation time, so it overlaps `bootstrap_ms` rather than adding to it.
 `source_file_count` counts explicit input hints, not automatically detected changes.
-`result` addresses the active or most recently finished attempt by ID in the
-current MCP process; unknown, superseded or pre-reconnection IDs return
+`result` addresses the active task or any of the last 20 finished attempts by ID in the
+current MCP process; unknown, evicted or pre-reconnection IDs return
 `TEST_RUN_NOT_FOUND`, never a different test's result. An active attempt may still
 be pending. The original outcome semantics also apply to detail reads: assertion
 failure is `ok=true, passed=false`; compilation/infrastructure failure is `ok=false`.
@@ -220,6 +224,16 @@ both Maven and Gradle. Without `build_java_home`, preparation also uses
 build JDK, switching only the test JVM reuses the compiler model and outputs.
 Omitting `java_home` restores the project's test JVM; the per-run override is
 not persisted into that model. Neither choice rewrites compiler source/target.
+
+Maven compiler/JDK conflicts report `FAST_COMPILE_JDK_INCOMPATIBLE` with
+`jdk_compatibility`: source/target/release levels, selected build/runtime homes,
+selection sources and detected Java/javac major versions. An already-failed
+Fast Test `run` returns these details directly; periodic status remains compact
+and points to `result`. The Maven-provided correction hint is preserved.
+Project launch retains the same structured conflict in `launch_error`, including
+failures while converting the Probe's module model. Explicit JDK choices are
+not silently replaced. Pass `build_java_home` for preparation and `java_home`
+for the test/application JVM when those selected JDKs need overriding.
 
 `wait_breakpoint` remains an internal Runtime-lineage compatibility alias. It
 is not advertised or accepted as a public MCP action.

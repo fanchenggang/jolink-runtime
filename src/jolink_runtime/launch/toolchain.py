@@ -1,16 +1,18 @@
-"""Pure discovery and operation specs for Java and Maven toolchains."""
+"""Discovery and supervised probe specifications for Java and Maven toolchains."""
 
 from __future__ import annotations
 
 import os
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Iterable
+from tempfile import TemporaryDirectory
+from typing import Callable, Iterable
 
 from .contracts import BuildOperationSpec
 from .idea_environment import IdeaBuildPreferences
+from .process_supervisor import OperationResult
 
 
 _IS_WINDOWS = os.name == "nt"
@@ -131,6 +133,71 @@ class JavaToolchainCandidate:
         return major if major > 0 else None
 
 
+def unavailable_java_context(rejected, reference, *, explicit_option=None):
+    if explicit_option:
+        rejected = [{**entry, "source": explicit_option} for entry in rejected]
+    details = {"configured_reference": reference, "jdk_candidates": rejected}
+    if not rejected:
+        if reference == "#JAVA_HOME":
+            details["discovery_reason"] = "JAVA_HOME is unset."
+        elif reference:
+            details["discovery_reason"] = "No JDK home was resolved for the configured reference."
+        else:
+            details["discovery_reason"] = "No JDK candidate was found in the project, JAVA_HOME or PATH."
+    return details
+
+
+def probe_java_candidates(resolver, candidates, *, cwd, log, run_operation,
+                          for_build, operation_prefix, minimum_version=None):
+    """Return the first usable candidate and the observed reasons for rejections."""
+    rejected = []
+    for original in candidates:
+        candidate = resolver.resolve_launcher(original, cwd, run_operation)
+        detail = {"home": str(original.home), "source": original.source}
+        if candidate is None:
+            rejected.append({**detail, "reason": "launcher_home_unresolved"})
+            continue
+        detail["home"] = str(candidate.home)
+        missing = None
+        if not candidate.has_runtime:
+            missing = candidate.java_executable
+        elif for_build and not candidate.has_compiler:
+            missing = candidate.javac_executable
+        if missing is not None:
+            rejected.append({**detail, "reason": "missing_executable", "executable": str(missing)})
+            continue
+
+        versions = {}
+        for program in (("java", "javac") if for_build else ("java",)):
+            compiler = program == "javac"
+            spec = resolver.compiler_probe_spec if compiler else resolver.probe_spec
+            offset = log.stat().st_size if log.is_file() else 0
+            result = run_operation(spec(candidate, cwd=cwd, output_capture=log,
+                                        operation_name=f"{operation_prefix}_{program}_probe"))
+            if not result.succeeded:
+                rejected.append({**detail, "reason": "probe_failed", "program": program,
+                                 "return_code": result.return_code, "timed_out": result.timed_out})
+                break
+            try:
+                with log.open("rb") as stream:
+                    stream.seek(offset)
+                    version_text = stream.read(65536).decode("utf-8", errors="replace")
+            except OSError:
+                version_text = ""
+            if compiler:
+                version = candidate.parse_compiler_major_version_output(version_text) or candidate.compiler_major_version
+            else:
+                version = candidate.parse_major_version_output(version_text) or candidate.major_version
+            if minimum_version is not None and (version is None or version < minimum_version):
+                rejected.append({**detail, "reason": "version_unavailable" if version is None else "version_too_old",
+                                 "program": program, "major": version, "minimum_major": minimum_version})
+                break
+            versions["detected_compiler_major_version" if compiler else "detected_major_version"] = version
+        else:
+            return replace(candidate, **versions), rejected
+    return None, rejected
+
+
 @dataclass(frozen=True)
 class MavenToolCandidate:
     argv_prefix: tuple[str, ...]
@@ -221,11 +288,62 @@ class JavaToolchainResolver:
             )
         java_on_path = shutil.which("java.exe" if _IS_WINDOWS else "java")
         if java_on_path:
-            references.append(
-                (Path(java_on_path).resolve().parent.parent, "PATH")
-            )
+            launcher = Path(java_on_path)
+            executable = launcher.resolve()
+            if (
+                _IS_WINDOWS
+                and launcher.parent.name.casefold() == "javapath"
+                and executable.parent.name.casefold() != "bin"
+            ):
+                # Oracle also ships forwarding EXEs, not just symlinks to bin/java.
+                shim = JavaToolchainCandidate(
+                    home=launcher.parent,
+                    java_executable=launcher,
+                    javac_executable=launcher.with_name("javac.exe"),
+                    source="windows_javapath",
+                )
+                return (*self._to_candidates(references), shim)
+            references.append((executable.parent.parent, "PATH"))
 
         return self._to_candidates(references)
+
+    @staticmethod
+    def resolve_launcher(
+        candidate: JavaToolchainCandidate,
+        cwd: Path,
+        run_operation: Callable[[BuildOperationSpec], OperationResult],
+    ) -> JavaToolchainCandidate | None:
+        if candidate.source != "windows_javapath":
+            return candidate
+        # Resolve lazily, only when this PATH candidate is actually needed.
+        with TemporaryDirectory(prefix="jolink-javapath-") as directory:
+            output = Path(directory) / "settings.log"
+            spec = BuildOperationSpec(
+                argv=(
+                    str(candidate.java_executable), "-Dsun.stderr.encoding=UTF-8",
+                    "-Dstderr.encoding=UTF-8", "-XshowSettings:properties", "-version",
+                ),
+                cwd=cwd,
+                output_capture=output,
+                timeout_seconds=15,
+                operation_name="windows_javapath_probe",
+            )
+            result = run_operation(spec)
+            if not result.succeeded:
+                return None
+            settings = output.read_text(encoding="utf-8", errors="replace")
+        match = re.search(r"(?m)^[ \t]*java\.home[ \t]*=[ \t]*(.+)$", settings)
+        if not match:
+            return None
+        home = Path(match.group(1).strip())
+        if not home.is_absolute():
+            return None
+        if home.name.casefold() == "jre" and (home.parent / "bin/javac.exe").is_file():
+            home = home.parent  # JDK 8 reports its private JRE as java.home.
+        return replace(
+            candidate, home=home, java_executable=home / "bin/java.exe",
+            javac_executable=home / "bin/javac.exe",
+        )
 
     @staticmethod
     def _to_candidates(

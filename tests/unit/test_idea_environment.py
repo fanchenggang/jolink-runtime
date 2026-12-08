@@ -10,6 +10,35 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def test_maven_submodule_inherits_only_reactor_jdks(tmp_path: Path) -> None:
+    module = tmp_path / "group" / "app"
+    _write(module / "pom.xml", "<project/>")
+    _write(tmp_path / "pom.xml", "<project><modules><module>group/app</module></modules></project>")
+    sdk = '<project><component name="ProjectRootManager" project-jdk-name="{}"/></project>'
+    runner = '<component name="MavenRunner"><option name="jreName" value="{}"/></component>'
+    _write(tmp_path / ".idea/misc.xml", sdk.format("root-sdk"))
+    _write(tmp_path / ".idea/workspace.xml", "<project>" + runner.format("root-runner")
+           + '<component name="MavenImportPreferences"><option name="localRepository" '
+             'value="$PROJECT_DIR$/private-repo"/></component></project>')
+    importer = IdeaEnvironmentImporter(idea_config_roots=())
+    inherited = importer.import_for_build(module, "maven")
+    assert (inherited.project_jdk_name, inherited.maven_runner_jdk_name) == ("root-sdk", "root-runner")
+    assert inherited.local_repository is None
+    assert importer.import_for_build(module, "gradle").project_jdk_name is None
+
+    _write(module / ".idea/workspace.xml", "<project>" + runner.format("#USE_PROJECT_JDK") + "</project>")
+    local_runner = importer.import_for_build(module, "maven")
+    assert (local_runner.project_jdk_name, local_runner.maven_runner_jdk_name) == ("root-sdk", "#USE_PROJECT_JDK")
+    (module / ".idea/workspace.xml").unlink()
+    _write(module / ".idea/misc.xml", sdk.format("local-sdk"))
+    local = importer.import_for_build(module, "maven")
+    assert (local.project_jdk_name, local.maven_runner_jdk_name) == ("local-sdk", None)
+
+    unrelated = tmp_path / "other"
+    _write(unrelated / "pom.xml", "<project/>")
+    assert importer.import_for_build(unrelated, "maven").project_jdk_name is None
+
+
 def test_imports_only_the_idea_build_environment_subset(
     tmp_path: Path,
     monkeypatch,
