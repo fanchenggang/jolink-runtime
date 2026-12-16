@@ -17,6 +17,35 @@ from jolink_runtime.launch.idea_environment import IdeaBuildPreferences
 model = shared_model
 
 
+def test_generated_source_directory_survives_cached_test_world(model):
+    generated = model.root / "custom/generated/main"
+    world = replace(model.world, generated_source_directory=generated)
+    model.fast.save(world, model.toolchain)
+    loaded, _ = model.fast.load(model.root, "maven")
+    assert loaded.generated_source_directory == generated
+
+
+@pytest.mark.parametrize("test_use_module_path", [False, True])
+def test_module_compile_and_runtime_choices_survive_cached_test_world(model, test_use_module_path):
+    fields = dict(module_name="example.app", module_descriptor=model.root / "src/module-info.java",
+                  module_path=(model.root / "deps/module.jar",), patch_module="example.app",
+                  add_reads=("example.app=ALL-UNNAMED",), add_exports=("example.app/internal=other",),
+                  test_use_module_path=test_use_module_path)
+    world = replace(model.world, **fields)
+    model.fast.save(world, model.toolchain)
+    loaded, _ = model.fast.load(model.root, "maven")
+    assert {name:getattr(loaded,name) for name in fields} == fields
+
+
+@pytest.mark.parametrize("roots", [None, (), (Path("second"), Path("first")),
+                                   (Path("resources.jar"), Path("not-created.zip"), Path("sources"))])
+def test_processor_source_roots_survive_cached_test_world(model, roots):
+    world = replace(model.world, processor_source_roots=roots)
+    model.fast.save(world, model.toolchain)
+    loaded, _ = model.fast.load(model.root, "maven")
+    assert loaded.processor_source_roots == roots
+
+
 def active_project(model, manager, monkeypatch, world):
     """Publish via the real finish method so the test cannot prefill a missing baseline."""
     attempt = Attempt(
@@ -77,12 +106,13 @@ def test_live_old_model_does_not_reuse_new_disk_baseline(model, monkeypatch, cha
     observed = []
 
     def restore(**kwargs):
+        assert manager._project is live  # The refreshed compiler model owns the close/reuse decision.
         observed.append(kwargs["world"].test_jvm_arguments)
         return replacement
 
     monkeypatch.setattr(manager, "_start_build_world", restore)
     assert manager._ensure_project(attempt) is replacement
-    assert observed == [("-Dmodel=B",)] and closed == [True]
+    assert observed == [("-Dmodel=B",)] and closed == []
     assert live.runner_jvm_arguments == ("-Dmodel=A",)
 
 

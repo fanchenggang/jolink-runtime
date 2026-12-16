@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import re
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 _MEMORY_ARGUMENT = re.compile(r"-J-Xm(?P<kind>[sx])(?P<size>\d+)(?P<unit>[kKmMgG]?)")
 _MAVEN_MEMORY = re.compile(r"(?P<size>\d+)(?P<unit>[kKmMgG]?)")
+_DOCLINT_GROUP = r"-?(?:all|accessibility|html|missing|reference|syntax)(?:/(?:public|protected|package|private))?"
+_DOCLINT = re.compile(rf"-Xdoclint(?::(?:none|{_DOCLINT_GROUP}(?:,{_DOCLINT_GROUP})*)|/package:-?[\w.$*]+(?:,-?[\w.$*]+)*)?")
 
 # These configure diagnostics, not Java generation. Keep unknown extensions
 # and source-rewriting modes out of this group; do not discard all -Xplugin.
@@ -88,10 +92,11 @@ def skipped_compiler_checks(modules, *, include_tests: bool = False) -> tuple[st
 def compiler_check_warnings(checks: Sequence[str]) -> tuple[str, ...]:
     if not checks:
         return ()
+    warning_policy = " Warnings were not treated as errors." if {"-Werror", "failOnWarning"}.intersection(checks) else ""
     return (
         "JDT did not run compiler checks: "
         + ", ".join(checks)
-        + ". Run the project's native build/CI for these checks.",
+        + "." + warning_policy + " Run the project's native build/CI for these checks.",
     )
 
 
@@ -110,14 +115,42 @@ class CompilerArgumentProfile:
     method_parameters: bool = False
     processor_names: tuple[str, ...] = ()
     processor_options: dict[str, str | None] = field(default_factory=dict)
+    module_path: tuple[str, ...] | None = None
+    patch_modules: tuple[str, ...] = ()
+    add_reads: tuple[str, ...] = ()
+    add_exports: tuple[str, ...] = ()
+    add_modules: tuple[str, ...] = ()
+    enable_preview: bool = False
 
     @property
     def skipped_checks(self) -> tuple[str, ...]:
-        return (
-            ("Error Prone",)
-            if any(item.category == "javac_check" for item in self.decisions)
-            else ()
-        )
+        categories = {item.category for item in self.decisions}
+        checks = (("javac_check", "Error Prone"), ("doclint", "DocLint"),
+                  ("warnings_as_errors", "-Werror"), ("fail_on_warning", "failOnWarning"))
+        return tuple(label for category, label in checks if category in categories)
+
+    def native_reason(self, level=None, java_home=None, jpms=None) -> str | None:
+        if self.unresolved_arguments:
+            return "UNMAPPED_COMPILER_ARGUMENT"
+        if self.enable_preview:
+            from .jdt_compile_session import SUPPORTED_JAVA_LEVELS
+            if level != max(SUPPORTED_JAVA_LEVELS):
+                return "JAVAC_PREVIEW_LEVEL"
+        if self.add_modules:
+            jpms = jpms or {}
+            if (not level or level < 9 or not java_home or self.patch_modules
+                    or jpms.get("moduleName") or jpms.get("patchModule")):
+                return "JAVAC_MODULE_RESOLUTION"
+            # A JDT limit-modules entry silently discards nonexistent names.
+            # Only translate known system roots, never aggregators or module-path artifacts.
+            try:
+                release = (Path(java_home) / "release").read_text(encoding="utf-8")
+            except OSError:
+                return "JAVAC_MODULE_RESOLUTION"
+            modules = re.search(r'^MODULES="([^"]+)"', release, re.MULTILINE)
+            if not modules or not set(self.add_modules).issubset(modules[1].split()):
+                return "JAVAC_MODULE_RESOLUTION"
+        return None
 
     @property
     def arguments_without_checks(self) -> tuple[str, ...]:
@@ -163,18 +196,57 @@ def classify_compiler_arguments(
     *,
     default_min_heap_mb: int = 64,
     default_max_heap_mb: int = 2048,
+    fail_on_warning: bool = False,
 ) -> CompilerArgumentProfile:
     min_heap = int(default_min_heap_mb)
     max_heap = int(default_max_heap_mb)
     decisions: list[CompilerArgumentDecision] = []
+    if fail_on_warning:
+        decisions.append(CompilerArgumentDecision("failOnWarning", "SKIPPED_FOR_JDT", "fail_on_warning"))
     method_parameters = False
     processor_names: tuple[str, ...] = ()
     processor_options: dict[str, str | None] = {}
+    module_path = None
+    patches, reads, exports = [], [], []
+    modules = []
+    preview = False
     skipped = _skipped_check_arguments(arguments)
     index = 0
     while index < len(arguments):
         raw = arguments[index]
         argument = str(raw).strip()
+        flag, equals, inline = argument.partition("=")
+        if flag in {"--module-path", "-p", "--patch-module", "--add-reads", "--add-exports", "--add-modules"}:
+            consumed = 1 if equals else 2
+            if equals or index + 1 < len(arguments):
+                value = inline if equals else str(arguments[index + 1])
+                if flag in {"--module-path", "-p"}:
+                    module_path = tuple(p for p in value.split(os.pathsep) if p)
+                elif flag == "--patch-module": patches.append(value)
+                elif flag == "--add-reads": reads.append(value)
+                elif flag == "--add-exports": exports.append(value)
+                elif flag == "--add-modules": modules.extend(value.split(","))
+                decisions.extend(CompilerArgumentDecision(str(a), "MAPPED_TO_JDT", "java_module_configuration")
+                                 for a in arguments[index:index+consumed])
+                index += consumed
+                continue
+        if argument == "--enable-preview":
+            preview = True
+            decisions.append(CompilerArgumentDecision(argument, "MAPPED_TO_JDT", "preview"))
+            index += 1
+            continue
+        if argument == "-Werror":
+            decisions.append(CompilerArgumentDecision(argument, "SKIPPED_FOR_JDT", "warnings_as_errors"))
+            index += 1
+            continue
+        if _DOCLINT.fullmatch(argument):
+            disabled = argument == "-Xdoclint:none"
+            decisions.append(CompilerArgumentDecision(
+                argument, "REDUNDANT_FOR_JDT" if disabled else "SKIPPED_FOR_JDT",
+                "optional_diagnostics_disabled" if disabled else "doclint",
+            ))
+            index += 1
+            continue
         if index in skipped:
             decisions.append(
                 CompilerArgumentDecision(argument, "SKIPPED_FOR_JDT", "javac_check")
@@ -199,7 +271,15 @@ def classify_compiler_arguments(
             )
             index += 2
             continue
-        if argument in {"-Xlint", "-nowarn", "-deprecation"} or argument.startswith(
+        if (argument in {"-Xmaxwarns", "-Xmaxerrs"} and index + 1 < len(arguments)
+                and re.fullmatch(r"[0-9]{1,10}", str(arguments[index + 1]))
+                and int(arguments[index + 1]) <= 2**31 - 1):
+            # These limit javac's presentation, not whether compilation succeeds.
+            decisions.extend(CompilerArgumentDecision(str(value), "REDUNDANT_FOR_JDT", "diagnostic_limit")
+                             for value in arguments[index:index + 2])
+            index += 2
+            continue
+        if argument in {"-Xlint", "-nowarn", "-deprecation", "-verbose", "-Xdiags:compact", "-Xdiags:verbose"} or argument.startswith(
             "-Xlint:"
         ):
             decisions.append(
@@ -217,7 +297,7 @@ def classify_compiler_arguments(
             ))
             index += 1
             continue
-        if argument == "-proc:none":
+        if argument in {"-proc:none", "-proc:full"}:
             decisions.append(
                 CompilerArgumentDecision(
                     argument=argument,
@@ -296,6 +376,10 @@ def classify_compiler_arguments(
             )
         )
         index += 1
+    if len(patches) > 1:
+        decisions = [CompilerArgumentDecision(item.argument, "UNRESOLVED", "unmapped_module_patch")
+                     if item.argument == "--patch-module" or item.argument.startswith("--patch-module=") or item.argument in patches
+                     else item for item in decisions]
     return CompilerArgumentProfile(
         worker_min_heap_mb=min_heap,
         worker_max_heap_mb=max_heap,
@@ -303,6 +387,9 @@ def classify_compiler_arguments(
         method_parameters=method_parameters,
         processor_names=processor_names,
         processor_options=processor_options,
+        module_path=module_path, patch_modules=tuple(patches),
+        add_reads=tuple(reads), add_exports=tuple(exports),
+        add_modules=tuple(dict.fromkeys(modules)), enable_preview=preview,
     )
 
 

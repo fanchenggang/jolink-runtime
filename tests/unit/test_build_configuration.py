@@ -426,6 +426,30 @@ def test_old_launch_cache_without_snapshot_requires_probe_not_deleting_cache(mod
     assert file.is_file()
 
 
+@pytest.mark.parametrize("kind,old_schema", [("launch", "jolink.project-launch-cache.v15"),
+                                           ("test", "jolink.fast-test-world.v18"),
+                                           ("launch", "jolink.project-launch-cache.v16"),
+                                           ("test", "jolink.fast-test-world.v19"),
+                                           ("launch", "jolink.project-launch-cache.v18"),
+                                           ("test", "jolink.fast-test-world.v22"),
+                                           ("launch", "jolink.project-launch-cache.v19"),
+                                           ("test", "jolink.fast-test-world.v23"),
+                                           ("launch", "jolink.project-launch-cache.v20"),
+                                           ("test", "jolink.fast-test-world.v25")])
+def test_pre_guard_cache_requires_probe_but_its_known_inputs_remain_useful(model, kind, old_schema):
+    model.save(kind)
+    path = (model.launch._file(model.root, model.intent.launch_name) if kind == "launch"
+            else model.fast._directory(model.root, "maven") / "build-world.json")
+    raw = json.loads(path.read_text())
+    raw["schema"] = old_schema
+    path.write_text(json.dumps(raw))
+    assert model.load(kind) is None
+    known = (model.launch.configuration_inputs(model.root, model.intent.launch_name) if kind == "launch"
+             else model.fast.configuration_inputs(model.root, "maven"))
+    assert model.pom in known
+    assert path.is_file(), "Refresh Probe, not the compile cache or the retained input inventory"
+
+
 def test_unreadable_configuration_and_missing_running_baseline_are_not_current(
     model, monkeypatch
 ):
@@ -489,16 +513,18 @@ def test_reload_restart_check_uses_running_model_not_new_cache(model, build_syst
     runtime._project_update_plans["active"] = prepared
     runtime._project_sessions["active"] = session
     runtime._launch_controller = SimpleNamespace(
-        snapshot=lambda: {"attempt_id": "active"}
+        snapshot=lambda: {"attempt_id": "active", "generation": 1}
     )
     refreshed = []
     runtime._last_project_request = object()
-    def refresh(action, request):
+    def refresh(_runtime, action, **kwargs):
         from jolink_runtime.core.models import RuntimeResult
-        refreshed.append(request)
-        return RuntimeResult(ok=True, data={"status": "project_launch_restarted"})
-    runtime.restart_project = refresh
-    # Restart refreshes the model; the old HotSwap-only path cannot bless it.
+        assert kwargs["restart"] is True
+        assert JdtLaunchService.configuration_rejection(kwargs["prepared"]) is not None
+        refreshed.append(kwargs["prepared"].jdt_build_world_plan)
+        return RuntimeResult(ok=True, data={"status": "restart_started"})
+    runtime._jdt_reload_service.start = refresh
+    # The background restart must refresh the running model before selecting a compiler.
     restarted = runtime.restart_current_project(RuntimeAction(action="restart"))
     reloaded = JdtReloadService(None).start(
         runtime,
@@ -508,16 +534,17 @@ def test_reload_restart_check_uses_running_model_not_new_cache(model, build_syst
         prepared=prepared,
         project_session=session,
     )
-    assert refreshed == [runtime._last_project_request]
-    assert restarted.ok and restarted.data["apply_method"] == "restart"
+    assert refreshed == [original]
+    assert restarted.ok and restarted.data["status"] == "restart_started"
     assert reloaded.data["error_code"] == "BUILD_CONFIGURATION_CHANGED"
 
 
 @pytest.mark.parametrize("explicit", [False, True])
 @pytest.mark.parametrize("default_exists", [False, True])
 @pytest.mark.parametrize("profile_extra", [False, True])
+@pytest.mark.parametrize("edit_during_settings_copy", [False, True])
 def test_launch_tracks_only_selected_settings_through_probe_and_cache(
-    model, tmp_path, monkeypatch, explicit, default_exists, profile_extra
+    model, tmp_path, monkeypatch, explicit, default_exists, profile_extra, edit_during_settings_copy
 ):
     from jolink_runtime.launch import project_launcher as module
 
@@ -540,7 +567,11 @@ def test_launch_tracks_only_selected_settings_through_probe_and_cache(
             supplied.append(kwargs["source_settings"])
             temporary = directory / "probe-settings.xml"
             temporary.write_text("<settings/>")
-            return SimpleNamespace(
+            if edit_during_settings_copy:
+                selected.write_text("<settings><!-- changed after settings copy --></settings>")
+            from jolink_runtime.launch.maven_probe import PreparedMavenProbe
+            return PreparedMavenProbe(
+                version="1", implementation_id="fixture", repository_id="local",
                 settings_file=temporary,
                 output_directory=directory,
                 goal="probe:export-build-world",
@@ -554,6 +585,7 @@ def test_launch_tracks_only_selected_settings_through_probe_and_cache(
         "module_root": str(model.root),
         "output_directory": str(model.root / "target/classes"),
         "source_roots": [str(model.root / "src/main/java")],
+        "processor_source_roots": [str(model.root / "src/main/java")],
         "resource_roots": [],
         "classpath": [],
         "processor_entries": [],
@@ -606,7 +638,7 @@ def test_launch_tracks_only_selected_settings_through_probe_and_cache(
         maven_runner_jdk_name=None,
         jdk_homes_by_name={},
     )
-    prepared = pipeline._prepare_maven_probe(
+    arguments = (
         context,
         request,
         model.intent,
@@ -618,6 +650,13 @@ def test_launch_tracks_only_selected_settings_through_probe_and_cache(
         directory,
         directory / "build.log",
     )
+    if edit_during_settings_copy:
+        from jolink_runtime.launch.probe_configuration import ProbeConfigurationChanged
+        with pytest.raises(ProbeConfigurationChanged) as error:
+            pipeline._prepare_maven_probe(*arguments)
+        assert str(selected) in error.value.context["changed_configuration_files"]
+        return
+    prepared = pipeline._prepare_maven_probe(*arguments)
     prepared = pipeline._stabilize(prepared)
     assert supplied == [selected if explicit or default_exists else None]
     model.plan = prepared.jdt_build_world_plan
@@ -663,3 +702,19 @@ def test_launch_tracks_only_selected_settings_through_probe_and_cache(
         JdtLaunchService.configuration_rejection(prepared).data["error_code"]
         == "BUILD_CONFIGURATION_CHANGED"
     )
+
+
+def test_reopened_live_plan_keeps_its_own_preparation_baseline(model):
+    selected = model.root / "target/metadata.txt"
+    resource = {"directory": str(selected.parent), "includes": [selected.name]}
+    model.plan = replace(model.plan, preparation_resource_sets=(resource,))
+    model.save("launch")
+    old = SimpleNamespace(jdt_build_world_plan=model.load("launch").jdt_plan, build_system="maven")
+    (selected.parent/"unrelated.class").touch()
+    assert JdtLaunchService.configuration_rejection(old) is None
+    selected.write_text("new match")
+    assert model.load("launch") is None
+    # Refreshing another disk-cache user cannot refresh this running JVM.
+    model.save("launch")
+    assert model.load("launch") is not None
+    assert JdtLaunchService.configuration_rejection(old).data["error_code"] == "BUILD_CONFIGURATION_CHANGED"

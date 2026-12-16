@@ -6,6 +6,7 @@ import os
 import zipfile
 from collections.abc import Sequence
 from pathlib import Path
+from .module_configuration import main_module_fields, descriptor_inputs
 from typing import Any
 
 from .jdt_compile_session import SUPPORTED_JAVA_LEVELS
@@ -338,6 +339,10 @@ def create_gradle_test_build_world(
         target_java_home=main_home,
         source_encoding=main_compile["encoding"],
         source_level=level,
+        generated_source_directory=Path(main_compile["generatedSourceOutputDirectory"])
+            if main_compile.get("generatedSourceOutputDirectory") else None,
+        processor_source_roots=tuple(Path(p) for p in main_compile["sourcePath"])
+            if main_compile.get("sourcePath") is not None else None,
         method_parameters=False,
         processor_entries=main_processors,
         java_agents=(),
@@ -357,6 +362,8 @@ def create_gradle_test_build_world(
             "build_system": "gradle",
             "gradle_version": model["gradleVersion"],
             "test_framework": runtime["framework"],
+            "requested_test_task": model.get("requestedTestTask", ""),
+            "test_task": runtime.get("taskPath", ""),
         },
         native_resource_oracle_required=bool(main_processors),
         skipped_compiler_checks=tuple(sorted(set(
@@ -372,7 +379,9 @@ def _runtime_options(runtime):
         args.append("-Xms" + runtime["minHeapSize"])
     if runtime["maxHeapSize"]:
         args.append("-Xmx" + runtime["maxHeapSize"])
-    args.extend("-D" + key + "=" + str(value) for key, value in runtime["systemPropertiesPrivate"].items())
+    # Gradle emits a bare -Dkey for null and empty values (present, empty).
+    args.extend("-D" + key if value is None or value == "" else f"-D{key}={value}"
+                for key, value in runtime["systemPropertiesPrivate"].items())
     return tuple(args), dict(runtime["environmentOverridesPrivate"])
 
 
@@ -380,6 +389,7 @@ def _module_test_world(model, project_root, inputs, environment, environment_nam
     from .gradle_module_world import module_world
 
     modules, target, classpath = module_world(model)
+    inputs = (*inputs, *descriptor_inputs(modules))
     runtime = model["testRuntime"]
     frameworks = {"junit_platform": "junit5", "junit4": "junit4", "testng": "testng"}
     _require(
@@ -397,6 +407,8 @@ def _module_test_world(model, project_root, inputs, environment, environment_nam
         )
     )
     return JavaTestBuildWorld(
+        **main_module_fields(target),
+        test_use_module_path=bool(runtime.get("useModulePath", False)),
         build_system="gradle",
         project_root=project_root,
         module_root=Path(target["module_root"]),
@@ -415,6 +427,10 @@ def _module_test_world(model, project_root, inputs, environment, environment_nam
         target_java_home=home,
         source_encoding=target["source_encoding"],
         source_level=target["source_level"],
+        generated_source_directory=Path(target["generated_source_directory"])
+            if target.get("generated_source_directory") else None,
+        processor_source_roots=tuple(Path(p) for p in target["processor_source_roots"])
+            if target.get("processor_source_roots") is not None else None,
         method_parameters=target["method_parameters"],
         processor_entries=tuple(Path(p) for p in target["processor_entries"]),
         processor_names=tuple(target.get("processor_names", ())),
@@ -445,6 +461,8 @@ def _module_test_world(model, project_root, inputs, environment, environment_nam
             "build_system": "gradle",
             "gradle_version": model["gradleVersion"],
             "test_framework": runtime["framework"],
+            "requested_test_task": model.get("requestedTestTask", ""),
+            "test_task": runtime.get("taskPath", ""),
         },
     )
 

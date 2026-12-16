@@ -48,12 +48,22 @@ class JavaTestBuildWorld:
     processor_names: tuple[str, ...] = ()
     processor_options: dict[str, str | None] = field(default_factory=dict)
     configuration_stamps: dict[str, str] | None = None
+    preparation_baseline: dict[str, Any] | None = None
     build_preferences: dict[str, object] = field(default_factory=dict)
     skipped_compiler_checks: tuple[str, ...] = ()
     skipped_build_steps: tuple[str, ...] = ()
     test_executions: tuple[dict[str, Any], ...] = ()
     framework_options: dict[str, str] = field(default_factory=dict)
     compilation_configuration: dict[str, Any] = field(default_factory=dict)
+    generated_source_directory: Path | None = None
+    processor_source_roots: tuple[Path, ...] | None = None
+    module_descriptor: Path | None = None
+    module_name: str | None = None
+    module_path: tuple[Path, ...] = ()
+    patch_module: str | None = None
+    add_reads: tuple[str, ...] = ()
+    add_exports: tuple[str, ...] = ()
+    test_use_module_path: bool = False
 
 
 class TestBuildWorldBootstrap(Protocol):

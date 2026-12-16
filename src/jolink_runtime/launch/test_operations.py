@@ -7,6 +7,12 @@ from pathlib import Path
 def dispatch_test_operation(manager, arguments):
     try:
         action = arguments.get("action", "run")
+        if action == "affected":
+            from .test_impact import affected
+            return affected(manager, arguments)
+        if action == "verification_report":
+            from .verification_report import verification_report
+            return verification_report(manager, arguments)
         if action in {"comparison_record", "compare"}:
             if action == "comparison_record":
                 return {"ok": True, "record": manager.comparison_record(arguments["test_run_id"])}
@@ -32,12 +38,12 @@ def dispatch_test_operation(manager, arguments):
                 source_files=source_files, groups=tuple((m, tuple(dict.fromkeys(t))) for m, t in groups.items()),
                 location=location, operation=action, short_wait_seconds=0,
                 timeout_seconds=arguments.get("execution_timeout", 300),
-                **{key: arguments[key] for key in ("java_home", "build_java_home", "maven_home", "maven_settings", "build_system") if key in arguments})
+                **{key: arguments[key] for key in ("java_home", "build_java_home", "maven_home", "maven_settings", "build_system", "test_task") if key in arguments})
         if arguments["action"] == "discover":
             return manager.start(project_path=Path(arguments["project_path"]), tests=(), source_files=(),
                 operation="discover", discovery_offset=arguments.get("offset", 0), discovery_limit=arguments.get("limit", 100), package_prefix=arguments.get("package_prefix", ""), class_name=arguments.get("class_name", ""),
                 timeout_seconds=arguments.get("execution_timeout", 300), short_wait_seconds=0,
-                **{key: arguments[key] for key in ("java_home", "build_java_home", "maven_home", "maven_settings", "build_system") if key in arguments})
+                **{key: arguments[key] for key in ("java_home", "build_java_home", "maven_home", "maven_settings", "build_system", "test_task") if key in arguments})
         if arguments["action"] == "result":
             return manager.result(arguments["test_run_id"], offset=arguments.get("offset", 0), limit=arguments.get("limit", 100))
         if arguments["action"] == "history":

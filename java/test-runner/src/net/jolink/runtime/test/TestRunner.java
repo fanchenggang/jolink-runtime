@@ -38,6 +38,22 @@ public final class TestRunner {
     private static boolean DISCOVERY_ONLY;
     private static final Map<String, String> OUTCOMES = new LinkedHashMap<>();
 
+    private static final Map<String, Long> STARTS = new LinkedHashMap<>();
+    private static final Map<String, Long> ELAPSED = new LinkedHashMap<>();
+
+    static synchronized void started(String key) {
+        STARTS.put(key, System.nanoTime());
+    }
+
+    static synchronized void finished(String key) {
+        Long start = STARTS.remove(key);
+        if (start != null) duration(key, System.nanoTime() - start);
+    }
+
+    private static synchronized void duration(String key, long nanos) {
+        if (nanos >= 0) ELAPSED.merge(key, nanos, Long::sum);
+    }
+
     static synchronized void outcome(String key, String status) {
         String prior = OUTCOMES.get(key);
         if ("failed".equals(prior) || ("passed".equals(prior) && "skipped".equals(status))) return;
@@ -48,6 +64,11 @@ public final class TestRunner {
     private static String[] optionValues(String name) {
         String value = TEST_OPTIONS.getProperty(name, "").trim();
         return value.isEmpty() ? new String[0] : value.split("\\s*,\\s*");
+    }
+
+    private static void requireNoJUnit4Listeners() {
+        if (optionValues("junit4_listeners").length != 0)
+            throw new IllegalArgumentException("This Maven provider listener configuration requires JUnit 4.");
     }
 
     private TestRunner() {
@@ -90,7 +111,9 @@ public final class TestRunner {
                 Path file = Paths.get(selectorsFile).resolveSibling("outcomes.jsonl");
                 try (BufferedWriter writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
                     for (Map.Entry<String, String> entry : OUTCOMES.entrySet()) {
-                        writer.write("[" + json(entry.getKey()) + "," + json(entry.getValue()) + "]");
+                        Long elapsed = ELAPSED.get(entry.getKey());
+                        writer.write("[" + json(entry.getKey()) + "," + json(entry.getValue()) + ","
+                                + (elapsed == null ? "null" : Double.toString(elapsed / 1000000.0)) + "]");
                         writer.newLine();
                     }
                 }
@@ -152,11 +175,65 @@ public final class TestRunner {
             }
             return total;
         }
+        if ("junit3".equals(framework)) return runJUnit3(selectors, loader);
         if ("junit4".equals(framework)) return runJUnit4(selectors, loader);
         if ("junit5".equals(framework)) return runJUnit5(selectors, loader);
         if ("testng".equals(framework)) return runTestNG(selectors, loader);
         if ("auto".equals(framework)) return runAuto(selectors, loader);
         throw new IllegalArgumentException("Unsupported test framework.");
+    }
+
+    private static Result runJUnit3(List<String> selectors, ClassLoader loader) throws Exception {
+        requireNoJUnit4Listeners();
+        if (optionValues("groups").length != 0 || optionValues("excluded_groups").length != 0)
+            throw new IllegalArgumentException("JUnit 3 does not support JUnit category filters.");
+        Class<?> test = Class.forName("junit.framework.Test", true, loader);
+        Class<?> suite = Class.forName("junit.framework.TestSuite", true, loader);
+        Class<?> results = Class.forName("junit.framework.TestResult", true, loader);
+        Class<?> problems = Class.forName("junit.framework.TestFailure", true, loader);
+        Object out = results.getConstructor().newInstance();
+        long start = System.nanoTime();
+        for (String selector : selectors) {
+            Selector parsed = Selector.parse(selector);
+            Class<?> cls = Class.forName(parsed.className, false, loader);
+            Object instance;
+            if (parsed.methodName != null) {
+                Method method = cls.getMethod(parsed.methodName);
+                if (!Class.forName("junit.framework.TestCase", false, loader).isAssignableFrom(cls)
+                        || !parsed.methodName.startsWith("test") || method.getReturnType() != Void.TYPE)
+                    throw new IllegalArgumentException("Not a selectable JUnit 3 test method: " + selector);
+                instance = suite.getMethod("createTest", Class.class, String.class).invoke(null, cls, parsed.methodName);
+            } else {
+                Method factory = legacySuite(cls);
+                if (factory != null && !java.lang.reflect.Modifier.isStatic(factory.getModifiers()))
+                    throw new IllegalArgumentException("JUnit 3 suite() must be static: " + selector);
+                instance = factory == null ? suite.getConstructor(Class.class).newInstance(cls) : factory.invoke(null);
+            }
+            test.getMethod("run", results).invoke(test.cast(instance), out);
+        }
+        Result total = new Result();
+        total.framework = "junit3";
+        total.tests = number(out, "runCount");
+        total.failed = total.failedTests = number(out, "failureCount") + number(out, "errorCount");
+        total.passed = Math.max(0, total.tests - total.failed);
+        total.durationMs = (System.nanoTime() - start) / 1_000_000;
+        for (String group : new String[]{"failures", "errors"}) {
+            java.util.Enumeration<?> entries = (java.util.Enumeration<?>) results.getMethod(group).invoke(out);
+            while (entries.hasMoreElements() && total.failures.size() < MAX_FAILURES) {
+                Object item = entries.nextElement();
+                total.addFailure(failure(String.valueOf(problems.getMethod("failedTest").invoke(item)),
+                        (Throwable) problems.getMethod("thrownException").invoke(item)));
+            }
+        }
+        return total;
+    }
+
+    private static Method legacySuite(Class<?> cls) {
+        try {
+            return cls.getMethod("suite");
+        } catch (NoSuchMethodException absent) {
+            return null;
+        }
     }
 
     private static Result runJUnit4(
@@ -166,6 +243,11 @@ public final class TestRunner {
         Class<?> coreType = Class.forName(
                 "org.junit.runner.JUnitCore", true, loader);
         Object core = coreType.getConstructor().newInstance();
+        for (String name : optionValues("junit4_listeners")) {
+            Class<?> type = Class.forName("org.junit.runner.notification.RunListener", true, loader);
+            Object listener = Class.forName(name, true, loader).asSubclass(type).getConstructor().newInstance();
+            coreType.getMethod("addListener", type).invoke(core, listener);
+        }
         if (!DISCOVERY_ONLY) {
             Object recorder = Class.forName("net.jolink.runtime.test.JUnit4Outcomes", true, loader)
                     .getConstructor().newInstance();
@@ -238,6 +320,7 @@ public final class TestRunner {
 
     private static Result runJUnit5(
             List<String> selectors, ClassLoader loader) throws Exception {
+        requireNoJUnit4Listeners();
         Class<?> builderType = Class.forName(
                 "org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder",
                 true, loader);
@@ -293,6 +376,12 @@ public final class TestRunner {
                     if ("hashCode".equals(name)) return System.identityHashCode(proxy);
                     if ("equals".equals(name)) return proxy == values[0];
                     if ("toString".equals(name)) return "joLink test outcomes";
+                    if ("executionStarted".equals(name)) {
+                        Object id = values[0];
+                        Class<?> identifier = Class.forName("org.junit.platform.launcher.TestIdentifier", true, loader);
+                        if ((Boolean) identifier.getMethod("isTest").invoke(id))
+                            started((String) identifier.getMethod("getUniqueId").invoke(id));
+                    }
                     if ("executionFinished".equals(name) || "executionSkipped".equals(name)) {
                         Object id = values[0];
                         Class<?> identifier = Class.forName("org.junit.platform.launcher.TestIdentifier", true, loader);
@@ -300,6 +389,7 @@ public final class TestRunner {
                                 : values[1].getClass().getMethod("getStatus").invoke(values[1]).toString();
                         if ((Boolean) identifier.getMethod("isTest").invoke(id) || "FAILED".equals(status)) {
                             String key = (String) identifier.getMethod("getUniqueId").invoke(id);
+                            finished(key);
                             outcome(key, "FAILED".equals(status) ? "failed" : "SUCCESSFUL".equals(status) ? "passed" : "skipped");
                         }
                     }
@@ -395,12 +485,15 @@ public final class TestRunner {
 
     private static Result runAuto(
             List<String> selectors, ClassLoader loader) throws Exception {
+        List<String> junit3 = new ArrayList<String>();
         List<String> junit4 = new ArrayList<String>();
         List<String> junit5 = new ArrayList<String>();
         List<String> testng = new ArrayList<String>();
         for (String selector : selectors) {
             String framework = selectorFramework(selector, loader);
-            if ("junit4".equals(framework)) {
+            if ("junit3".equals(framework)) {
+                junit3.add(selector);
+            } else if ("junit4".equals(framework)) {
                 junit4.add(selector);
             } else if ("junit5".equals(framework)) {
                 junit5.add(selector);
@@ -412,6 +505,7 @@ public final class TestRunner {
             }
         }
         Result total = new Result();
+        if (!junit3.isEmpty()) total.merge(runJUnit3(junit3, loader));
         if (!junit4.isEmpty()) {
             total.merge(runJUnit4(junit4, loader));
         }
@@ -421,18 +515,19 @@ public final class TestRunner {
         if (!testng.isEmpty()) {
             total.merge(runTestNG(testng, loader));
         }
-        int frameworkCount = (!junit4.isEmpty() ? 1 : 0)
+        int frameworkCount = (!junit3.isEmpty() ? 1 : 0) + (!junit4.isEmpty() ? 1 : 0)
                 + (!junit5.isEmpty() ? 1 : 0)
                 + (!testng.isEmpty() ? 1 : 0);
         total.framework = frameworkCount > 1
                 ? "mixed"
                 : !junit5.isEmpty() ? "junit5"
-                : !testng.isEmpty() ? "testng" : "junit4";
+                : !testng.isEmpty() ? "testng" : !junit3.isEmpty() ? "junit3" : "junit4";
         return total;
     }
 
     private static Result runTestNG(
             List<String> selectors, ClassLoader loader) throws Exception {
+        requireNoJUnit4Listeners();
         Class<?> testngType = Class.forName("org.testng.TestNG", true, loader);
         Class<?> suiteType = Class.forName(
                 "org.testng.xml.XmlSuite", true, loader);
@@ -448,7 +543,13 @@ public final class TestRunner {
         Object test = testType.getConstructor(suiteType).newInstance(suite);
         testType.getMethod("setName", String.class)
                 .invoke(test, "explicit selectors");
-        testType.getMethod("setPreserveOrder", Boolean.class).invoke(test, Boolean.TRUE);
+        // TestNG's XML API used a String before changing to Boolean. Preserve
+        // the requested class order through the API the project actually ships.
+        try {
+            testType.getMethod("setPreserveOrder", Boolean.class).invoke(test, Boolean.TRUE);
+        } catch (NoSuchMethodException legacy) {
+            testType.getMethod("setPreserveOrder", String.class).invoke(test, "true");
+        }
 
         Map<String, Set<String>> selected =
                 new LinkedHashMap<String, Set<String>>();
@@ -547,6 +648,9 @@ public final class TestRunner {
                 String owner = (String) Class.forName("org.testng.IClass", true, loader).getMethod("getName").invoke(testClass);
                 String method = (String) testResultType.getMethod("getName").invoke(item);
                 outcome(owner + "#" + method, status);
+                long startMs = ((Number) testResultType.getMethod("getStartMillis").invoke(item)).longValue();
+                long endMs = ((Number) testResultType.getMethod("getEndMillis").invoke(item)).longValue();
+                if (startMs > 0 && endMs >= startMs) duration(owner + "#" + method, (endMs - startMs) * 1000000L);
             }
         }
         for (Object item : failed) {
@@ -600,6 +704,17 @@ public final class TestRunner {
                     }
                 }
             }
+        }
+        if (frameworks.isEmpty()) {
+            try {
+                Class<?> legacy = Class.forName("junit.framework.Test", false, loader);
+                Method factory = legacySuite(type);
+                if (legacy.isAssignableFrom(type) || (factory != null && java.lang.reflect.Modifier.isStatic(factory.getModifiers())
+                        && legacy.isAssignableFrom(factory.getReturnType()))) {
+                    try { Class.forName("org.junit.runner.JUnitCore", false, loader); return "junit4"; }
+                    catch (ClassNotFoundException absent) { return "junit3"; }
+                }
+            } catch (ClassNotFoundException absent) { /* Not a JUnit 3/4 classpath. */ }
         }
         if (frameworks.size() != 1) {
             return "unknown";
@@ -749,9 +864,8 @@ public final class TestRunner {
                     continue;
                 }
                 Path entry = Paths.get(line).toAbsolutePath().normalize();
-                if (!Files.exists(entry)) {
-                    throw new IOException("Test classpath entry is unavailable.");
-                }
+                // Match the Java launcher's classpath semantics: absent optional
+                // outputs are harmless until an actual class is required.
                 entries.add(entry.toString());
                 if (entries.size() > 4096) {
                     throw new IOException("Test classpath has too many entries.");

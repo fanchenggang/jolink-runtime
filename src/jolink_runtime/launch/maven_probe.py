@@ -20,6 +20,9 @@ _MAX_SETTINGS_BYTES = 4 * 1024 * 1024
 _MAX_REPORT_BYTES = 8 * 1024 * 1024
 
 
+REQUESTED_TEST_PROPERTIES = ("-Dmaven.test.skip=false", "-DskipTests=false")
+
+
 class MavenProbeError(RuntimeError):
     def __init__(
         self,
@@ -56,6 +59,45 @@ class PreparedMavenProbe:
     implementation_id: str
     version: str
     repository_id: str
+    user_settings: Path | None = None
+
+    @property
+    def settings_arguments(self) -> tuple[str, ...]:
+        original = self.user_settings or Path.home() / ".m2/settings.xml"
+        return "-s", str(self.settings_file), f"-Djolink.probe.userSettings={original}"
+
+    @property
+    def artifact_cache_argument(self) -> str:
+        from .jdt_workspace_store import jolink_cache_root
+        return f"-Djolink.probe.artifactCache={jolink_cache_root() / 'maven-artifacts' / self.version}"
+
+    @property
+    def selected_module(self) -> Path:
+        return Path((self.output_directory / "selected-module.txt").read_text(encoding="utf-8"))
+
+    def check_failure(self, *, tests: bool, log: Path) -> None:
+        selection = self.output_directory / "selection-error.txt"
+        if selection.is_file():
+            code, *candidates = selection.read_text(encoding="utf-8").splitlines()
+            raise MavenProbeError(code, "Select one Maven module or specify its project_path.",
+                                   context={"candidate_modules": candidates})
+        marker = self.output_directory / "source-rewrite.txt"
+        if marker.is_file():
+            raise MavenProbeError(
+                "FAST_TEST_COMPILER_ARGUMENT_UNSUPPORTED" if tests else "MAVEN_COMPILER_ARGUMENT_UNSUPPORTED",
+                marker.read_text(encoding="utf-8"),
+                context={"source_rewrite": "Error Prone IN_PLACE"},
+            )
+        marker = self.output_directory / "upstream-compile-error.txt"
+        if marker.is_file():
+            from .build_log import redacted_build_log_tail
+            producer = marker.read_text(encoding="utf-8")
+            raise MavenProbeError(
+                "MAVEN_NATIVE_COMPILE_FAILED",
+                f"Maven could not compile upstream module {producer}.",
+                context={"compile_backend": "maven_native", "module": producer,
+                         "diagnostics": [{"message": "\n".join(redacted_build_log_tail(log))}]},
+            )
 
 
 class ProductMavenProbe:
@@ -189,6 +231,7 @@ class ProductMavenProbe:
             implementation_id=self.implementation_id,
             version=self.version,
             repository_id=repository_id,
+            user_settings=source_settings,
         )
 
     def _stage(self, repository_root: Path) -> None:
@@ -215,13 +258,14 @@ class ProductMavenProbe:
                 hashlib.sha1(data).hexdigest().encode("ascii"),
             )
 
+    @staticmethod
     def _create_settings(
-        self,
         *,
         source_settings: Path | None,
         destination: Path,
         repository_root: Path,
         repository_id: str,
+        local_dependencies: bool = False,
     ) -> None:
         if source_settings is not None:
             data = source_settings.expanduser().resolve(strict=True).read_bytes()
@@ -297,7 +341,11 @@ class ProductMavenProbe:
         ET.SubElement(releases, tag("enabled")).text = "true"
         ET.SubElement(releases, tag("updatePolicy")).text = "never"
         snapshots = ET.SubElement(repository, tag("snapshots"))
-        ET.SubElement(snapshots, tag("enabled")).text = "false"
+        ET.SubElement(snapshots, tag("enabled")).text = "true" if local_dependencies else "false"
+        if local_dependencies:
+            ET.SubElement(snapshots, tag("updatePolicy")).text = "never"
+            normal = ET.SubElement(ET.SubElement(profile, tag("repositories")), tag("repository"))
+            normal.extend(repository)
         active = child(root, "activeProfiles")
         ET.SubElement(active, tag("activeProfile")).text = repository_id
         _write_atomic(

@@ -10,6 +10,7 @@ import uuid
 
 from .jdt_workspace_store import JdtWorkspaceStore, jolink_cache_root
 from .test_build_world import JavaTestBuildWorld
+from .gradle_module_world import dormant_language_roots, mixed_sources_present
 from .toolchain import JavaToolchainCandidate
 from .idea_environment import build_preferences_key
 from .gradle_probe import environment_input_stamps as _environment_inputs
@@ -17,9 +18,12 @@ from .configuration_inputs import (
     configuration_file_stamps,
     maven_configuration_files,
     preparation_stamps,
+    module_preparation_fields,
 )
+from .probe_configuration import recorded_configuration_inputs, recorded_probe_inputs
 
-_SCHEMA = "jolink.fast-test-world.v15"
+def _schema(build_system):
+    return "jolink.fast-test-world.v42" if build_system == "maven" else "jolink.fast-test-world.v34"
 
 
 def _paths(values) -> tuple[Path, ...]:
@@ -41,7 +45,7 @@ def _inputs(project: Path, build_system: str, additional=()) -> dict[str, str]:
     if build_system == "maven":
         return configuration_file_stamps(maven_configuration_files(project, additional))
     return configuration_file_stamps(dict.fromkeys(
-        (*_input_files(project, build_system), *(Path(p) for p in additional))))
+        (*_input_files(project, build_system), *(Path(p) for p in additional))), gradle=True)
 
 
 def _world_configuration_files(world):
@@ -56,6 +60,7 @@ def _world_configuration_files(world):
 
 class FastTestCache:
     def __init__(self, root: Path | None = None) -> None:
+        self.last_miss_details = {}
         self.last_miss_reason = "no_saved_model"
         self.root = root or jolink_cache_root() / "fast-test"
 
@@ -69,24 +74,31 @@ class FastTestCache:
     def workspace_store(self, project: Path, build_system: str) -> JdtWorkspaceStore:
         return JdtWorkspaceStore(self._directory(project, build_system) / "workspace")
 
+    def configuration_inputs(self, project: Path, build_system: str) -> tuple[Path, ...]:
+        return recorded_configuration_inputs(self._directory(project, build_system) / "build-world.json", "inputs")
+
+    def gradle_probe_inputs(self, project):
+        return recorded_probe_inputs(self._directory(project, "gradle") / "build-world.json", "inputs", _schema("gradle"))
+
     def is_current(self, project: Path, build_system: str, *, build_preferences=None) -> bool:
         path = self._directory(project, build_system) / "build-world.json"
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            return raw.get("schema") == _SCHEMA and self.snapshot_is_current(
+            return raw.get("schema") == _schema(build_system) and self.snapshot_is_current(
                 project, build_system, raw, build_preferences=build_preferences
             )
         except (OSError, json.JSONDecodeError):
             return False
 
     def load(self, project: Path, build_system: str, *, build_preferences=None, include_snapshot=False):
+        self.last_miss_details = {}
         path = self._directory(project, build_system) / "build-world.json"
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            if raw.get("schema") != _SCHEMA:
+            if raw.get("schema") != _schema(build_system):
                 self.last_miss_reason = "cache_schema_changed"
                 return None
-            reason = self.snapshot_miss_reason(project, build_system, raw, build_preferences=build_preferences)
+            reason = self.snapshot_miss_reason(project, build_system, raw, build_preferences=build_preferences, details=self.last_miss_details)
             if reason:
                 self.last_miss_reason = reason
                 return None
@@ -96,6 +108,7 @@ class FastTestCache:
                 JavaTestBuildWorld(
                     compilation_configuration=dict(world["compilation_configuration"]),
                     configuration_stamps=dict(raw["inputs"]),
+                    preparation_baseline=raw["preparation_stamps"],
                     build_preferences=dict(raw["build_preferences"]),
                     test_run_order=world.get("test_run_order", ""),
                     skipped_compiler_checks=tuple(world.get("skipped_compiler_checks", ())),
@@ -104,6 +117,13 @@ class FastTestCache:
                     framework_options=dict(world.get("framework_options", {})),
                     processor_names=tuple(world.get("processor_names", ())),
                     processor_options=dict(world.get("processor_options", {})),
+                    module_name=world.get("module_name"),
+                    module_descriptor=Path(world["module_descriptor"]) if world.get("module_descriptor") else None,
+                    module_path=_paths(world.get("module_path", ())),
+                    patch_module=world.get("patch_module"),
+                    add_reads=tuple(world.get("add_reads", ())),
+                    add_exports=tuple(world.get("add_exports", ())),
+                    test_use_module_path=bool(world.get("test_use_module_path", False)),
                     build_system=build_system,
                     project_root=Path(world["project_root"]),
                     module_root=Path(world["module_root"]),
@@ -118,6 +138,10 @@ class FastTestCache:
                     target_java_home=Path(world["target_java_home"]),
                     source_encoding=world["source_encoding"],
                     source_level=int(world["source_level"]),
+                    generated_source_directory=Path(world["generated_source_directory"])
+                        if world.get("generated_source_directory") else None,
+                    processor_source_roots=_paths(world["processor_source_roots"])
+                        if world.get("processor_source_roots") is not None else None,
                     method_parameters=bool(world["method_parameters"]),
                     processor_entries=_paths(world["processor_entries"]),
                     java_agents=tuple(world["java_agents"]),
@@ -157,7 +181,7 @@ class FastTestCache:
     def save(self, world: JavaTestBuildWorld, build_jdk: JavaToolchainCandidate, *, configuration_snapshot=None) -> None:
         def values(paths): return [str(path) for path in paths]
         payload = {
-            "schema": _SCHEMA,
+            "schema": _schema(world.build_system),
             **(configuration_snapshot if configuration_snapshot is not None else self.model_snapshot(world)),
             "build_jdk": {
                 "home": str(build_jdk.home), "java_executable": str(build_jdk.java_executable),
@@ -177,6 +201,10 @@ class FastTestCache:
                 "resource_roots": values(world.resource_roots),
                 "target_java_home": str(world.target_java_home),
                 "source_encoding": world.source_encoding, "source_level": world.source_level,
+                "generated_source_directory": str(world.generated_source_directory)
+                    if world.generated_source_directory is not None else None,
+                "processor_source_roots": values(world.processor_source_roots)
+                    if world.processor_source_roots is not None else None,
                 "method_parameters": world.method_parameters,
                 "processor_entries": values(world.processor_entries), "java_agents": list(world.java_agents),
                 "extra_worker_jvm_arguments": list(world.extra_worker_jvm_arguments),
@@ -199,6 +227,13 @@ class FastTestCache:
                 "framework_options": world.framework_options,
                 "processor_names": world.processor_names,
                 "processor_options": world.processor_options,
+                "module_name": world.module_name,
+                "module_descriptor": str(world.module_descriptor) if world.module_descriptor is not None else None,
+                "module_path": values(world.module_path),
+                "patch_module": world.patch_module,
+                "add_reads": list(world.add_reads),
+                "add_exports": list(world.add_exports),
+                "test_use_module_path": world.test_use_module_path,
             },
         }
         path = self._directory(world.project_root, world.build_system) / "build-world.json"
@@ -214,18 +249,25 @@ class FastTestCache:
     @staticmethod
     def model_snapshot(world):
         """The same captured inputs accompany both the live model and its disk copy."""
-        inputs = [str(p) for m in world.modules for p in m.get("preparation_inputs", ())]
-        roots = [str(p) for m in world.modules for p in m.get("preparation_roots", ())]
-        resources = [r for m in world.modules for r in m.get("preparation_resource_sets", ())]
+        preparation = module_preparation_fields(world.modules)
+        inputs = list(map(str, preparation["preparation_inputs"]))
+        roots = list(map(str, preparation["preparation_roots"]))
+        resources = list(preparation["preparation_resource_sets"])
+        named = list(map(str, preparation["preparation_named_outputs"]))
+        generated = list(map(str, preparation["preparation_generated_roots"]))
         return {
             "build_preferences": dict(world.build_preferences),
             "configuration_files": [str(p) for p in _world_configuration_files(world)],
             "inputs": dict(world.configuration_stamps) if world.configuration_stamps is not None else FastTestCache.input_snapshot(world),
             "environment_inputs": _environment_inputs(world.configuration_environment_names),
             "preparation_inputs": inputs,
+            "dormant_language_roots": dormant_language_roots(world.modules),
             "preparation_roots": roots,
             "preparation_resource_sets": resources,
-            "preparation_stamps": preparation_stamps(inputs, roots, resources),
+            "preparation_named_outputs": named,
+            "preparation_generated_roots": generated,
+            "preparation_stamps": (world.preparation_baseline if world.preparation_baseline is not None else
+                                   preparation_stamps(inputs, roots, resources, named, generated_roots=generated)),
         }
 
     @staticmethod
@@ -233,9 +275,11 @@ class FastTestCache:
         return FastTestCache.snapshot_miss_reason(project, build_system, snapshot, build_preferences=build_preferences) is None
 
     @staticmethod
-    def snapshot_miss_reason(project, build_system, snapshot, *, build_preferences=None):
+    def snapshot_miss_reason(project, build_system, snapshot, *, build_preferences=None, details=None):
         """Compare the supplied model's baseline, never substitute a disk model."""
         try:
+            if mixed_sources_present(snapshot.get("dormant_language_roots", {})):
+                return "new_language_sources"
             if build_preferences_key(snapshot.get("build_preferences"), build_system) != build_preferences_key(
                 build_preferences, build_system
             ):
@@ -244,16 +288,22 @@ class FastTestCache:
                 snapshot.get("preparation_inputs", ()),
                 snapshot.get("preparation_roots", ()),
                 snapshot.get("preparation_resource_sets", ()),
+                snapshot.get("preparation_named_outputs", ()), snapshot.get("preparation_stamps"),
+                snapshot.get("preparation_generated_roots", ()),
             )
+            from .configuration_inputs import changed_inputs
             if snapshot.get("preparation_stamps") != prepared:
+                if details is not None:
+                    details.update(changed_inputs(snapshot.get("preparation_stamps"), prepared))
                 return "preparation_inputs_changed"
             if snapshot.get("environment_inputs") != _environment_inputs(
                 snapshot.get("environment_inputs", ())
             ):
                 return "environment_changed"
-            if snapshot.get("inputs") != _inputs(
-                project, build_system, snapshot.get("configuration_files", ())
-            ):
+            current = _inputs(project, build_system, snapshot.get("configuration_files", ()))
+            if snapshot.get("inputs") != current:
+                if details is not None:
+                    details.update(changed_inputs(snapshot.get("inputs"), current))
                 return "build_configuration_changed"
             return None
         except OSError:

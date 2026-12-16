@@ -1,14 +1,15 @@
 """Shared file/directory inputs for the existing Build World caches."""
 
 import hashlib
+from functools import lru_cache
+import os
 import re
-import stat as stat_types
+from stat import S_ISREG
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from .maven_reactor import maven_build_root
-from .source_selection import SourceSelection
-from .file_scan import scan_files
+from .source_selection import selected_files
 
 
 def maven_environment_references(paths):
@@ -68,47 +69,142 @@ def build_configuration_stamps(project, build_system, inputs):
         if build_system == "maven"
         else inputs
     )
-    return configuration_file_stamps(files)
+    return configuration_file_stamps(files, gradle=build_system == "gradle")
 
 
-def expand_configuration_inputs(paths):
+def gradle_directory_files(directory):
+    """Read gradle/ configuration, not a nested Gradle project's own runtime outputs."""
+    for root, dirs, files in os.walk(directory):
+        if not {"settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"}.isdisjoint(files):
+            dirs[:] = (d for d in dirs if d not in {".gradle", ".kotlin", "build"})
+        for name in files:
+            file = Path(root) / name
+            if file.is_file():
+                yield file
+
+
+def expand_configuration_inputs(paths, *, gradle=False):
     for value in paths:
         path = Path(value)
         yield path
         if path.is_dir():
-            yield from sorted(item for item in path.rglob("*") if item.is_file())
+            if gradle and path.name == "gradle":
+                yield from sorted(gradle_directory_files(path))
+            elif gradle and path.name == "init.d":
+                yield from sorted(item for item in path.iterdir()
+                                  if item.name.endswith((".gradle", ".gradle.kts")) and item.is_file())
+            else:
+                yield from sorted(item for item in path.rglob("*") if item.is_file())
 
 
-def configuration_file_stamps(paths):
+def configuration_file_stamps(paths, *, gradle=False):
     return {
         str(path): hashlib.sha256(path.read_bytes()).hexdigest()
         if path.is_file()
         else "directory"
         if path.is_dir()
         else "missing"
-        for path in expand_configuration_inputs(paths)
+        for path in expand_configuration_inputs(paths, gradle=gradle)
     }
 
 
-def preparation_stamps(paths, roots=(), resource_sets=()):
-    """Stat generator inputs and selected resources without reading file contents."""
+@lru_cache(maxsize=256)
+def _named_output_digest(path, observed_stat):
+    # The key is the observed file identity, not just the pathname. Ordinary
+    # resources and directories never enter this cache.
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def generated_java_roots(modules):
+    """Track generated Java by content when a sibling build can recreate it."""
+    roots = set()
+    for module in modules:
+        sources = (*module.get("source_roots", ()), *module.get("test_source_roots", ()))
+        if build := module.get("build_directory"):
+            roots.update(Path(s) for s in sources if Path(s).is_relative_to(build))
+        for output in module.get("native_compile", {}).get("extraGeneratedPaths", ()):
+            path = Path(output)
+            if any(path.is_relative_to(s) or Path(s).is_relative_to(path) for s in sources):
+                roots.add(path)
+    return frozenset(roots)
+
+
+def is_generated_java(path, source_roots):
+    return bool(source_roots) and path.suffix == ".java" and (
+        path in source_roots or not source_roots.isdisjoint(path.parents)
+    )
+
+
+def preparation_stamps(paths, roots=(), resource_sets=(), named_outputs=(), baseline=None, generated_roots=()):
+    """Only read contents for new or restamped outputs in the existing input scan."""
     result = {}
-    for value in dict.fromkeys(paths):
-        path = Path(value)
+    named = set(map(str, named_outputs))
+    generated = set(map(Path, generated_roots))
+    for path in expand_configuration_inputs(dict.fromkeys(paths)):
         try:
-            metadata = path.stat()
-            directory = stat_types.S_ISDIR(metadata.st_mode)
-            result[str(path)] = "directory" if directory else [metadata.st_mtime_ns, metadata.st_size]
-            if directory:
-                for child, metadata in scan_files(path):
-                    result[str(child)] = [metadata.st_mtime_ns, metadata.st_size]
+            stat = path.stat()
+            name = str(path)
+            if S_ISREG(stat.st_mode) and (name in named or is_generated_java(path, generated)):
+                observed = [stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns, stat.st_dev, stat.st_ino]
+                old = (baseline or {}).get(name)
+                if isinstance(old, dict) and old.get("stat") == observed:
+                    result[name] = old
+                else:
+                    digest = _named_output_digest(path, tuple(observed))
+                    if isinstance(old, dict) and old.get("sha256") == digest:
+                        # Only advance the stat hint after verifying identical bytes.
+                        # Large regenerated trees can exceed the digest LRU.
+                        old["stat"] = observed
+                        result[name] = old
+                    else:
+                        result[name] = {"stat": observed, "sha256": digest}
+            else:
+                result[name] = [stat.st_mtime_ns, stat.st_size] if S_ISREG(stat.st_mode) else "directory"
         except FileNotFoundError:
             result[str(path)] = "missing"
     result.update({"root:" + str(path): Path(path).is_dir() for path in roots})
     for resource in resource_sets:
         root = Path(resource["directory"])
-        selection = SourceSelection(resource)
-        for path, metadata in scan_files(root):
-            if selection.accepts(path.relative_to(root).as_posix()):
-                result[str(path)] = [metadata.st_mtime_ns, metadata.st_size]
+        for path in selected_files(root, resource):
+            stat = path.stat()
+            # A generated resource may also be an explicitly observed output.
+            # Preserve that content-aware comparison over the broad resource tree.
+            result.setdefault(str(path), [stat.st_mtime_ns, stat.st_size])
     return result
+
+
+def module_preparation_fields(modules):
+    """The same preparation selections feed launch and Fast Test caches."""
+    result = {key: tuple(dict.fromkeys(Path(p) for module in modules for p in module.get(key, ())))
+              for key in ("preparation_inputs", "preparation_roots", "preparation_named_outputs")}
+    result["preparation_resource_sets"] = tuple(r for module in modules for r in module.get("preparation_resource_sets", ()))
+    result["preparation_generated_roots"] = tuple(sorted(generated_java_roots(modules)))
+    return result
+
+
+def plan_preparation_stamps(plan):
+    return preparation_stamps(
+        plan.preparation_inputs, plan.preparation_roots, plan.preparation_resource_sets,
+        getattr(plan, "preparation_named_outputs", ()), getattr(plan, "preparation_baseline", None),
+        getattr(plan, "preparation_generated_roots", ()),
+    )
+
+
+def changed_inputs(previous, current, limit=8):
+    """Bounded diagnostics from snapshots already compared. Never return values."""
+    changes = []
+    previous = previous or {}
+    for key in sorted(previous.keys() | current.keys()):
+        if key not in previous:
+            change = "added"
+        elif key not in current:
+            change = "removed"
+        elif previous[key] != current[key]:
+            change = "modified"
+        else:
+            continue
+        changes.append({"path": key, "change": change})
+        if len(changes) > limit:
+            break
+    return {"changed_inputs": changes[:limit], "more_changes": len(changes) > limit}

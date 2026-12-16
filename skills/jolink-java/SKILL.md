@@ -32,12 +32,16 @@ verification task into tool installation or treat missing tools as test success.
 
 - Native Maven/Gradle probes export resolved source roots, classpaths, compiler and
   processor settings. Supported source/resource preparation still uses the build
-  system; repeated business-source compilation uses headless Eclipse JDT's Java
-  Builder (ECJ), not a fresh `mvn test` or `gradle test` lifecycle on every edit.
+  system. Ordinary Java uses Eclipse JDT's Java Builder (ECJ). Gradle source
+  sets with mixed JVM languages, additional output directories, or custom Java compile actions use
+  native Gradle tasks, with separate test and application outputs. Neither
+  path wraps a full test lifecycle on every edit.
 - JDT keeps workspace/build state on disk, tracks source deltas and dependent
   modules, and reuses unchanged output. Main/test have separate compilation
   settings within one Worker. Cold or invalidated workspaces can require a full build.
 - Tests execute in an independent JVM using the project's JUnit/TestNG libraries.
+  An absent `compiled_source_count` is not zero: Gradle can compile without
+  reporting an exact count.
   Application updates send compiled class bytes to the running JVM through JDWP
   `RedefineClasses`, or restart on those same outputs when HotSwap is unsuitable.
   Debugging observes actual JVM events, stacks and values. No running IDE is required.
@@ -96,13 +100,17 @@ or silently switch installation sources. Installation is a separate user task.
   is useful. With a managed HTTP trigger, `wait_mode="blocking"` combines arming,
   triggering and waiting. Use separate `arm`/`await` for an intervening external action.
 
-For a Maven reactor, pass the selected tests' module directory and fully qualified
-selectors (for example, `example.ServiceTest#works`). Use the project's intended
-JDK: `java_home` also supplies the build JDK unless `build_java_home` is set.
-When a run reports `jdk_candidates`, inspect the rejected path/source and reason,
-then correct the JDK in `retry_arguments`. For selector errors use the returned
-module and qualified names, preserving the other working arguments. If several
-modules match, choose the intended one or use `discover` in that module.
+Use the selected module directory when known. A unique Java test class can be
+selected as `ServiceTest#works`. Prefer qualified selectors if already known.
+For ambiguous names inspect `selector_matches` or use `discover` and narrow
+the module. Check `preparation.resolved_selectors` for actual selections.
+
+Project builds honor explicit JDKs and IDEA choices. For Fast Test, `java_home`
+also supplies the build JDK unless `build_java_home` is set. With no explicit
+choice, a clear Maven or Gradle language-level declaration can select a newer
+installed build JDK. Check `preparation.build_java_home`, `build_jdk_source`
+and any `jdk_compatibility` diagnostics before overriding a project's JDK.
+If the project already pins an incompatible JDK, pass the corrected argument.
 
 Example — tool `java_fast_test` (replace the example project and selector):
 
@@ -117,6 +125,26 @@ Example — tool `java_application` (an application already managed by joLink):
 ```
 
 ## Read results, then continue
+
+- When blocked on the result, use `timeout=30`. When independent work remains,
+  submit with `timeout=0`, do that work, then wait on the same ID for up to 30
+  seconds. Avoid repeated short polls. Use terminal details already returned.
+- After repairing a test failure, follow `rerun_action` if available. Check the
+  original selection again before handoff. For incomplete selectors or setup
+  errors, fix the cause and run the original selection.
+- Before choosing a regression set, consider `java_fast_test(action="affected",
+  project_path=..., changes="working_tree")` or `changes="base..head"`. For
+  explicit changes, pass `source_files` instead. Review reasons and module paths,
+  then run the selected tests. This is a lexical recommendation over the current
+  checkout. Include indirect, integration and resource-related cases separately.
+- For pre-commit verification use `action="verification_report", test_run_id=...`.
+  Supply `native_reports` only for actual Maven Surefire or Gradle JUnit XML files
+  under this project. Check source changes, head, native report age and counts.
+  State the original build exit status separately. A missing, stale or unverified
+  report gives no evidence of current native success. Run the native build when
+  required. For slow runs check `slow_tests`, `preparation.changed_inputs` and
+  `compare.duration_changes_ms`. Durations can overlap under parallel execution.
+
 
 - Launch, restart and Fast Test wait up to `timeout`, capped at 30 seconds.
   Cold preparation can take minutes. For a pending task, follow the returned
@@ -143,6 +171,10 @@ Example — tool `java_application` (an application already managed by joLink):
 - After HotSwap, verify with a fresh request or relevant test. It does not rerun
   constructors/static initialization or reset existing framework state. Unknown
   HotSwap outcome is not definite failure; follow the returned guidance.
+- `apply_method=deferred_load` means only unloaded classes were updated on disk,
+  not redefined in the JVM. `deferred_classes` lists classes unloaded when checked;
+  normal first use can load the new output. Verify through the intended application
+  path, not forced class loading. New framework components may still require a restart.
 - Use the returned `suspension_id` for inspection. Always resume or clean up a
   suspension you create. Redefined-class breakpoints can become stale; reset them
   against the current source when reported.

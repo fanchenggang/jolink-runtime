@@ -18,7 +18,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 from mcp.server.lowlevel import Server
 
-from ..transport.process_observer import trace_operation
+from ..transport.process_observer import trace_operation, trace_stage
 from .. import __version__
 from ..core.dispatcher import Dispatcher, runtime_operation
 from ..core.json_values import json_values
@@ -565,7 +565,11 @@ class RuntimeMCPBoundary:
         ignored = sorted(set(args) - accepted)
         for key in ignored:
             args.pop(key)
-        result = await self._call_tool(name, args, request_id=request_id)
+        trace_stage("executing")
+        try:
+            result = await self._call_tool(name, args, request_id=request_id)
+        finally:
+            trace_stage("idle")
         if name == "java_fast_test" and result.structuredContent:
             run_id = result.structuredContent.get("test_run_id")
             if run_id:

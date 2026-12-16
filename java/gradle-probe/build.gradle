@@ -3,7 +3,10 @@ plugins {
 }
 
 group = 'io.jolink'
-version = '0.1.0-modules2'
+version = '0.1.0-modules28-fork1'
+
+// Share Java source selection and compiler policy between both Java 8 probes.
+compileJava.source('../maven-probe/src/main/java/io/jolink/compiler')
 
 java {
     sourceCompatibility = JavaVersion.VERSION_1_8

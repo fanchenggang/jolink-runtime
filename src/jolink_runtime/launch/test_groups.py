@@ -36,6 +36,7 @@ def run_grouped(manager, parent):
     parent.state = "running"
     totals = dict.fromkeys(("tests", "passed_count", "failed_count", "skipped_count"), 0)
     rows = []
+    parent.compiled_source_count = 0
     comparison = {"version": 1, "test_run_id": parent.test_run_id, "project_path": str(parent.project_path),
                   "selection": [], "outcomes": {}, "framework": [], "build_jdk": [], "test_jvm": []}
     for child in _module_runs(manager, parent):
@@ -47,7 +48,10 @@ def run_grouped(manager, parent):
                "total_ms": round((time.monotonic() - child.started_monotonic) * 1000, 1)}
         rows.append(row)
         parent.output_logs += child.output_logs
-        parent.compiled_source_count += child.compiled_source_count
+        if child.compiled_source_count is None or parent.compiled_source_count is None:
+            parent.compiled_source_count = None
+        else:
+            parent.compiled_source_count += child.compiled_source_count
         for key in totals:
             totals[key] += row.get(key, 0)
         if record:

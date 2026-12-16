@@ -1,5 +1,30 @@
 # joLink Fast Test
 
+## 开发验证
+
+在项目根目录调用 `java_fast_test`。以下各行是单独的调用示例。
+
+```jsonl
+{"action":"affected","project_path":".","changes":"working_tree"}
+{"action":"affected","project_path":".","changes":"HEAD~1..HEAD"}
+{"action":"run","project_path":".","tests":["OrderServiceTest#refund"],"timeout":30}
+{"action":"verification_report","test_run_id":"test_0123456789ab","native_reports":["target/surefire-reports/TEST-example.OrderServiceTest.xml"]}
+```
+
+- 受影响测试推荐使用当前检出目录的 Java 测试源码、类名引用和本会话运行记录。可用
+  `source_files` 传入指定文件。间接依赖、反射、资源和配置变更仍需人工补充测试范围。
+- 测试类短名唯一时直接执行，同名时从 `selector_matches` 选择完整类名。显式指定的
+  JDK 和 IDEA 配置优先。环境默认 JDK 过低时，工具会依据可识别的版本声明查找匹配 JDK。
+- 有独立工作时可用 `timeout=0` 提交，随后用 `java_status(action="wait")` 等待原任务。
+  失败后先看诊断，修复后按 `rerun_action` 重跑，交付前仍需验证原选择范围。
+- `slow_tests` 展示实测耗时最长的五个测试标识。并行测试可能重叠，不能直接相加推断总耗时。
+  `compare` 的 `duration_changes_ms` 表示当前耗时减基线耗时。缓存失效时可看
+  `preparation.changed_inputs`。
+- 验证报告只汇总本次选择。JDT 源码检查比较文件名、修改时间和大小，无法核实时返回
+  `unknown`。可选原生报告仅汇总项目内指定的 XML，标明早于测试的旧文件。
+  发布前还需核对原生构建的退出状态、分支与工作区改动。
+
+
 Fast Test不是`mvn test`或`gradle test`的包装。构建系统只负责通过Probe导出测试
 Build World；main/test编译由持久JDT workspace完成，测试由独立Runner JVM执行。
 

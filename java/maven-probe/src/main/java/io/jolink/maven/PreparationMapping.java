@@ -19,18 +19,32 @@ import org.w3c.dom.Node;
 
 /** Consume m2e execution declarations without embedding Eclipse or guessing goal names. */
 final class PreparationMapping {
+    private final PomInstructions instructions = new PomInstructions();
+    boolean incremental;
     private static final String EMBEDDED = "META-INF/m2e/lifecycle-mapping-metadata.xml";
     private final Map<File, Xpp3Dom> embedded = new HashMap<>();
+    private final Xpp3Dom development;
     private final Xpp3Dom defaults;
 
     PreparationMapping() throws Exception {
-        try (InputStream input = getClass().getResourceAsStream("/META-INF/jolink/preparation-mapping.xml")) {
-            defaults = read(input);
+        development = mapping("development-mapping.xml");
+        defaults = mapping("preparation-mapping.xml");
+    }
+
+    private static Xpp3Dom mapping(String name) throws Exception {
+        try (InputStream input = PreparationMapping.class.getResourceAsStream("/META-INF/jolink/" + name)) {
+            return read(input);
         }
     }
 
     String skipReason(MavenSession session, MavenProject project, MojoExecution execution) throws Exception {
         PluginParameterExpressionEvaluator evaluator = new PluginParameterExpressionEvaluator(session, execution);
+        incremental = false;
+        PomInstructions.Directive directive = instructions.find(project, execution);
+        if (directive != null && directive.pom.equals(project.getFile().getCanonicalFile())) {
+            incremental = directive.incremental;
+            return directive.ignore ? "project_m2e_instruction" : null;
+        }
         // Maven has already merged active profiles, parent configuration and properties.
         if (project.getPluginManagement() != null) {
             for (Plugin plugin : project.getPluginManagement().getPlugins()) {
@@ -41,6 +55,13 @@ final class PreparationMapping {
                 }
             }
         }
+        if (directive != null) {
+            incremental = directive.incremental;
+            return directive.ignore ? "inherited_m2e_instruction" : null;
+        }
+        // A plugin's bundled execute is not an explicit project request to
+        // check or rewrite sources on every development launch.
+        if ("ignore".equals(action(development, execution, evaluator, false))) return "jolink_development_mapping";
         Artifact artifact = execution.getMojoDescriptor().getPluginDescriptor().getPluginArtifact();
         File file = artifact == null ? null : artifact.getFile();
         if (file != null && file.isFile()) {
@@ -80,9 +101,7 @@ final class PreparationMapping {
             boolean matches = true;
             if (parameters != null) for (Xpp3Dom parameter : parameters.getChildren()) {
                 Xpp3Dom actual = child(execution.getConfiguration(), parameter.getName());
-                String value = actual == null ? null : actual.getValue();
-                if (value == null && actual != null) value = actual.getAttribute("default-value");
-                Object resolved = value == null ? null : evaluator.evaluate(value);
+                Object resolved = MojoParameters.value(actual, evaluator);
                 if (!Objects.equals(parameter.getValue(), resolved == null ? null : resolved.toString())) matches = false;
             }
             if (!matches) continue;

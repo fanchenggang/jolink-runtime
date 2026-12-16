@@ -41,7 +41,7 @@ performs it before sending a request, is outside this server-side tolerance.
 ### Tool surface
 
 - `java_application`: `launch`, `attach`, `restart`, `stop`, `detach`
-- `java_fast_test`: `run` (default), `cancel`, `result`, `discover`, `history`, `rerun_failed`, `run_grouped`, `comparison_record`, `compare`
+- `java_fast_test`: `run` (default), `cancel`, `result`, `discover`, `history`, `rerun_failed`, `run_grouped`, `comparison_record`, `compare`, `affected`, `verification_report`
 - `java_status`: `processes`, `status`, `logs`, `wait`
 - `java_debugger`: `breakpoint`, `exception`, `wait_event`, `threads`,
   `stack`, `variables`, `evaluate`, `step`, `resume`, `cleanup_debug_state`
@@ -49,6 +49,39 @@ performs it before sending a request, is outside this server-side tolerance.
 See [enhancements.zh-CN.md](enhancements.zh-CN.md) for unreleased discovery/history/reruns,
 execution deadlines, cursors/task waits, processor inputs, HTTP readiness, conditional
 breakpoints, stepping and deferred class loading.
+
+### Test selection and verification
+
+The project build keeps explicit JDK and IDEA runner choices. With an implicit
+launcher, simple Maven compiler declarations, local parent properties and
+Gradle language levels can select a matching installed JDK. The effective
+native build remains authoritative. A unique Java class name can include a
+nested class and a method. Check `preparation.resolved_selectors`, or choose
+a qualified class from `selector_matches` when names collide.
+
+- `affected` takes a project directory and either `source_files`, or `changes`
+  set to `working_tree` or `base..head`. It includes staged and untracked
+  files in working-tree mode. It reads candidate Java test sources in the
+  current checkout and returns ranked suggestions with evidence and module
+  paths. It performs no test execution. Name references are lexical and can
+  miss indirect calls, dynamically generated tests and resource changes.
+- `verification_report` accepts a retained `test_run_id`. An available JDT
+  baseline compares Java file paths, sizes and modification times on demand.
+  Unknown source state is reported for unavailable baselines, including grouped
+  runs. HEAD alone does not capture uncommitted changes. Optional
+  `native_reports` are JUnit XML files inside the original project. Their
+  counts are observations only. Files older than the Fast Test attempt are
+  marked. Build exit status must be checked separately.
+- `slow_tests` lists up to five measured framework identifiers in descending
+  duration. JUnit Platform preserves unique IDs. JUnit 4 and TestNG aggregate
+  repeated events with the same identifier. Durations may overlap. Compare
+  common identifiers via `duration_changes_ms` (current minus baseline).
+- A completed failing selection with complete selectors includes a
+  `rerun_action`. Fix the cause before requesting the rerun. For pending
+  work, call `java_status` with `action="wait"` and the original task ID.
+- Probe invalidation can include up to eight `changed_inputs` with paths and
+  change kinds. Additional paths are indicated by `more_changes`. Startup
+  warnings also mention changed build or preparation inputs.
 
 ### Java expression evaluation (unreleased first version)
 
@@ -365,9 +398,9 @@ Concurrent MCP server installers revalidate an already-published winner after
 an atomic-rename race. Worker `Xms`/`Xmx` are either mapped from safe Maven
 compiler process-memory arguments or use bounded product defaults.
 
-The product uses Eclipse 4.40 / JDT 3.46 and a managed Temurin 21 Worker JDK,
+The product uses Eclipse 4.40 / JDT 3.46 and a managed Temurin 21 Worker JRE,
 independent of the project's build, target and application JDK. An explicit
-`JOLINK_WORKER_JAVA_HOME` selects an existing compatible Worker JDK instead of
+`JOLINK_WORKER_JAVA_HOME` selects an existing compatible Worker Java runtime (including a full JDK) instead of
 downloading the managed one. The joLink Worker bundle itself has Java 17 bytecode;
 this does not imply that the complete Eclipse dependency closure supports every
 Java 17 installation. Maven/Gradle Probe and Test Runner artifacts retain Java 8

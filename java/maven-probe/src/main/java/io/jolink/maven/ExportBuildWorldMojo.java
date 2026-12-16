@@ -18,6 +18,7 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.jar.JarEntry;
@@ -50,7 +51,7 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
 )
 public final class ExportBuildWorldMojo extends AbstractMojo {
     private static final String SCHEMA = "jolink.maven-build-world-probe.v2";
-    private static final String PROBE_VERSION = "0.1.0-fasttest34";
+    private static final String PROBE_VERSION = "0.1.0-fasttest69-fork2";
     private static final String IMPLEMENTATION_ID_RESOURCE =
         "/META-INF/jolink/probe-implementation-id.txt";
     private static final String PROCESSOR_SERVICE =
@@ -67,6 +68,11 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
     private org.apache.maven.lifecycle.internal.LifecycleExecutionPlanCalculator executionPlans;
     private org.eclipse.aether.RepositorySystemSession processorRepositorySession;
     private CompilerExecutions compilerExecutions;
+    private ConfigurationSnapshot configurationSnapshot;
+    @Component
+    private org.apache.maven.model.building.ModelProcessor modelProcessor;
+    @Component
+    private org.apache.maven.plugin.BuildPluginManager buildPluginManager;
 
     private static final class ProcessorFacts {
         final String processingMode;
@@ -160,14 +166,17 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
             RepositorySystem repositories, org.eclipse.aether.RepositorySystem resolver,
             org.eclipse.aether.RepositorySystemSession repositorySession,
             org.apache.maven.lifecycle.internal.LifecycleExecutionPlanCalculator plans,
-            File destination) throws MojoExecutionException {
+            org.apache.maven.plugin.BuildPluginManager plugins,
+            File destination, ConfigurationSnapshot configuration) throws MojoExecutionException {
         project = selected;
         session = activeSession;
         repositorySystem = repositories;
         artifactResolver = resolver;
         processorRepositorySession = repositorySession;
         executionPlans = plans;
+        buildPluginManager = plugins;
         outputDirectory = destination;
+        configurationSnapshot = configuration;
         execute();
     }
 
@@ -175,6 +184,13 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
     public void execute() throws MojoExecutionException {
         if (outputDirectory == null) {
             throw new MojoExecutionException("jolink.probe.outputDirectory is required");
+        }
+        if (configurationSnapshot == null) {
+            try {
+                configurationSnapshot = ConfigurationSnapshot.capture(session.getProjects(), modelProcessor);
+            } catch (IOException error) {
+                throw new MojoExecutionException("Unable to capture Maven configuration", error);
+            }
         }
         final List<String> classpath;
         final List<String> testClasspath;
@@ -184,7 +200,7 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         } catch (DependencyResolutionRequiredException error) {
             throw new MojoExecutionException("Compile/test classpath is unresolved", error);
         }
-        compilerExecutions = CompilerExecutions.resolve(session, project, executionPlans);
+        compilerExecutions = CompilerExecutions.resolve(session, project, executionPlans, buildPluginManager, configurationSnapshot);
         String json = render(
             classpath,
             testClasspath,
@@ -233,7 +249,9 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         out.append('{');
         field(out, "schema", SCHEMA, false);
         field(out, "probeVersion", PROBE_VERSION, true);
+        field(out, "defaultSourceEncoding", java.nio.charset.Charset.defaultCharset().name(), true);
         field(out, "probeImplementationId", implementationId(), true);
+        configurationSnapshot.appendTo(out);
         out.append(",\"project\":{");
         field(out, "groupId", project.getGroupId(), false);
         field(out, "artifactId", project.getArtifactId(), true);
@@ -245,14 +263,27 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         stringList(out, "compileSourceRoots", project.getCompileSourceRoots(), true);
         booleanField(out, "testSourcesRequired", Boolean.parseBoolean(project.getProperties().getProperty("jolink.probe.testSourcesRequired", "false")), true);
         stringList(out, "compileClasspathElements", classpath, true);
+        try { ModuleConfiguration.append(out, session, project, compilerExecutions, buildPluginManager); }
+        catch (Exception error) { throw new MojoExecutionException("Unable to resolve module configuration", error); }
         field(out, "compilerConfiguration", compilerExecutions.main.configuration.toString(), true);
         field(out, "testCompilerConfiguration", compilerExecutions.test.configuration.toString(), true);
-        field(out, "generatedSourceOutputDirectory", generatedDirectory(compilerExecutions.main.configuration, false), true);
-        field(out, "testGeneratedSourceOutputDirectory", generatedDirectory(compilerExecutions.test.configuration, true), true);
+        field(out, "compilerExecutable", compilerExecutions.main.executable, true);
+        field(out, "testCompilerExecutable", compilerExecutions.test.executable, true);
+        field(out, "generatedSourceOutputDirectory", compilerExecutions.main.generatedSourceDirectory == null
+            ? null : canonical(compilerExecutions.main.generatedSourceDirectory), true);
+        field(out, "generatedTestSourceOutputDirectory", compilerExecutions.test.generatedSourceDirectory == null
+            ? null : canonical(compilerExecutions.test.generatedSourceDirectory), true);
         stringList(out, "compilerExecutionIds", compilerExecutions.main.ids, true);
         stringList(out, "testCompilerExecutionIds", compilerExecutions.test.ids, true);
+        // The representative configuration alone can miss a policy on a later equivalent execution.
+        stringList(out, "compilerWarningPolicies", new ArrayList<>(compilerExecutions.main.warningPolicies), true);
+        stringList(out, "testCompilerWarningPolicies", new ArrayList<>(compilerExecutions.test.warningPolicies), true);
         booleanField(out, "compilerConfigurationAmbiguous", compilerExecutions.main.ambiguous, true);
         booleanField(out, "testCompilerConfigurationAmbiguous", compilerExecutions.test.ambiguous, true);
+        booleanField(out, "compilerNativeSourcePasses", compilerExecutions.main.nativeSourcePasses(), true);
+        booleanField(out, "testCompilerNativeSourcePasses", compilerExecutions.test.nativeSourcePasses(), true);
+        if (compilerExecutions.main.nativeSourcePasses()) numberField(out, "compilerHighestTarget", compilerExecutions.main.highestTarget, true);
+        if (compilerExecutions.test.nativeSourcePasses()) numberField(out, "testCompilerHighestTarget", compilerExecutions.test.highestTarget, true);
         try {
             stringList(out, "runtimeClasspathElements", project.getRuntimeClasspathElements(), true);
         } catch (DependencyResolutionRequiredException error) {
@@ -339,6 +370,40 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         );
         stringList(out, "testClasspathElements", testClasspath, true);
         stringList(out, "preparationInputs", contextPaths(SourcePreparation.INPUTS), true);
+        out.append(",\"preparedSourceFiles\":{");
+        Object sourceFiles = project.getContextValue(PreparedSourceFile.KEY);
+        if (sourceFiles instanceof Map) {
+            boolean comma = false;
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) sourceFiles).entrySet()) {
+                field(out, (String) entry.getKey(), (String) entry.getValue(), comma);
+                comma = true;
+            }
+        }
+        out.append('}');
+        stringList(out, "preparationNamedOutputs", contextPaths(SourcePreparation.NAMED_OUTPUTS), true);
+        stringList(out, "postTestExecutions", contextPaths(SourcePreparation.POST_TEST), true);
+        stringList(out, "postTestKinds", contextPaths(SourcePreparation.POST_KINDS), true);
+        stringList(out, "postTestOutputs", contextPaths(SourcePreparation.POST_OUTPUTS), true);
+        field(out, "buildDirectory", project.getBuild().getDirectory(), true);
+        stringList(out, "postTestInputs", contextPaths(SourcePreparation.POST_INPUTS), true);
+        stringList(out, "postTestProducts", contextPaths(SourcePreparation.POST_PRODUCTS), true);
+        if (System.getProperty("jolink.probe.testPlugins") != null)
+            stringList(out, "selectedTestPlugins", java.util.Arrays.asList(System.getProperty("jolink.probe.testPlugins").split(",")), true);
+        booleanField(out, "nativeArtifactCompile", Boolean.TRUE.equals(project.getContextValue(ReactorArtifacts.COMPILE)), true);
+        stringList(out, "artifactInputs", contextPaths(ReactorArtifacts.INPUTS), true);
+        stringList(out, "artifactProducts", contextPaths(ReactorArtifacts.PRODUCTS), true);
+        Object producedArtifact = project.getContextValue(ReactorArtifacts.KEY);
+        booleanField(out, "sharedArtifact", Boolean.TRUE.equals(project.getContextValue(ReactorArtifactCache.SHARED)), true);
+        if (producedArtifact instanceof File) field(out, "producedArtifact", canonical((File) producedArtifact), true);
+        if (project.getContextValue(ReactorArtifacts.TESTS) != null)
+            field(out, "preparedTestOutput", canonical(ReactorArtifacts.tests(project)), true);
+        Object patch = project.getContextValue(ReactorArtifacts.PATCH);
+        if (patch instanceof File) field(out, "preparedTestModule", canonical((File) patch), true);
+        Object testJar = project.getContextValue(ReactorArtifacts.TEST_JAR);
+        if (testJar instanceof File) {
+            field(out, "preparedTestJar", canonical((File) testJar), true);
+            field(out, "testJarSource", canonical((File) project.getContextValue(ReactorArtifacts.TEST_JAR_SOURCE)), true);
+        }
         stringList(out, "preparationRoots", contextPaths(SourcePreparation.ROOTS), true);
         resourceInputs(out);
         stringList(out, "preparationExecutions", contextPaths(SourcePreparation.EXECUTIONS), true);
@@ -389,7 +454,9 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
             false
         );
         out.append(",\"executions\":");
-        TestRuntimeConfiguration.appendExecutions(out, project, session);
+        TestRuntimeConfiguration.appendExecutions(out, project, session, buildPluginManager, executionPlans,
+                compilerExecutions.main.moduleName != null || compilerExecutions.test.moduleName != null,
+                artifactResolver, processorRepositorySession == null ? session.getRepositorySession() : processorRepositorySession);
         field(
             out,
             "runnerSupportSelectedVersion",
@@ -681,6 +748,10 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
             ? compilerExecutions.main : compilerExecutions.test;
         Xpp3Dom configuration = selected.configuration;
         String proc = childValue(configuration, "proc");
+        List<String> arguments = compilerArguments(configuration);
+        for (String argument : arguments)
+            if (java.util.Arrays.asList("-proc:none", "-proc:full", "-proc:only").contains(argument))
+                proc = argument.substring("-proc:".length());
         String processingMode = processingMode(proc);
         List<String> options = compilerOptions(configuration);
         List<String> explicitNames = childValues(
@@ -688,7 +759,6 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
             "annotationProcessor"
         );
         Xpp3Dom explicitPaths = child(configuration, "annotationProcessorPaths");
-        List<String> arguments = compilerArguments(configuration);
         for (int i = 0; i + 1 < arguments.size(); i++) {
             if ("-processor".equals(arguments.get(i))) {
                 explicitNames = new ArrayList<>(java.util.Arrays.asList(arguments.get(++i).split(",")));
@@ -701,7 +771,7 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         int unmodeledCompilerArgCount =
             unmodeledProcessorCompilerArgCount(configuration);
         boolean executionConfiguration = hasProcessorConfiguration(configuration);
-        if (procPropertyCount > 0) {
+        if (proc.contains("${")) {
             return new ProcessorFacts(
                 processingMode,
                 "PROC_PROPERTY_UNRESOLVED",
@@ -844,8 +914,12 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         out.append(']');
     }
 
-    @SuppressWarnings("unchecked")
     private List<String> contextPaths(String key) {
+        return contextPaths(project, key);
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<String> contextPaths(MavenProject project, String key) {
         Object value = project.getContextValue(key);
         return value instanceof List ? (List<String>) value : Collections.emptyList();
     }
@@ -915,17 +989,9 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         Xpp3Dom configuration
     ) {
         int count = 0;
-        Xpp3Dom arguments = child(configuration, "compilerArgs");
-        if (arguments != null) {
-            for (Xpp3Dom item : arguments.getChildren("arg")) {
-                if (isUnmodeledProcessorCompilerArg(value(item))) {
-                    count++;
-                }
-            }
-        }
-        String argument = childValue(configuration, "compilerArgument");
-        if (isUnmodeledProcessorCompilerArg(argument)) {
-            count++;
+        for (String arg : compilerArguments(configuration)) {
+            if (java.util.Arrays.asList("-proc:none", "-proc:full", "-proc:only").contains(arg)) continue;
+            if (isUnmodeledProcessorCompilerArg(arg)) count++;
         }
         Xpp3Dom legacy = child(configuration, "compilerArguments");
         if (legacy != null) {
@@ -1055,7 +1121,7 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         return options;
     }
 
-    private static List<String> compilerArguments(Xpp3Dom configuration) {
+    static List<String> compilerArguments(Xpp3Dom configuration) {
         List<String> options = new ArrayList<>();
         Xpp3Dom arguments = child(configuration, "compilerArgs");
         if (arguments != null) {
@@ -1066,11 +1132,7 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         }
         String argument = childValue(configuration, "compilerArgument");
         if (!argument.isEmpty()) {
-            try {
-                options.addAll(java.util.Arrays.asList(org.codehaus.plexus.util.cli.CommandLineUtils.translateCommandline(argument)));
-            } catch (Exception error) {
-                throw new IllegalArgumentException("Invalid compilerArgument quoting.", error);
-            }
+            options.addAll(java.util.Arrays.asList(MavenPlexus.split(argument)));
         }
         Xpp3Dom legacy = child(configuration, "compilerArguments");
         if (legacy != null) {
@@ -1111,16 +1173,6 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
     private static String value(Xpp3Dom value) {
         return value == null || value.getValue() == null
             ? "" : value.getValue().trim();
-    }
-
-    private String generatedDirectory(Xpp3Dom configuration, boolean test) {
-        Xpp3Dom configured = configuration.getChild(test ? "generatedTestSourcesDirectory" : "generatedSourcesDirectory");
-        String value = configured == null ? null : configured.getValue();
-        File directory = value == null || value.trim().isEmpty()
-                ? new File(project.getBuild().getDirectory(), test ? "generated-test-sources/test-annotations" : "generated-sources/annotations")
-                : new File(value);
-        if (!directory.isAbsolute()) directory = new File(project.getBasedir(), directory.getPath());
-        return directory.toPath().toAbsolutePath().normalize().toString();
     }
 
     private static String implementationId() throws MojoExecutionException {

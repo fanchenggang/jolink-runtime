@@ -9,7 +9,9 @@ public final class JUnit4Outcomes extends RunListener {
     private static String key(Description test) {
         return test.getClassName() + "#" + test.getMethodName();
     }
+    @Override public void testStarted(Description test) { TestRunner.started(key(test)); }
     @Override public void testFinished(Description test) {
+        TestRunner.finished(key(test));
         // An assumption violation also emits testFinished; retain its skipped outcome.
         if (!skipped.remove(test)) TestRunner.outcome(key(test), "passed");
     }

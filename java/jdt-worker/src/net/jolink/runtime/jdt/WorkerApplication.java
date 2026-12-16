@@ -73,8 +73,16 @@ public final class WorkerApplication implements IApplication {
     private IJavaProject javaProject;
     private String projectName = PROJECT_NAME;
     private ModuleWorkspace modules;
+    private final JavaModuleSupport javaModules = new JavaModuleSupport();
 
     void useProjectName(String name) { projectName = name; }
+    private boolean enablePreview;
+
+    void configureModules(String paths, String patch, String reads, String exports, String roots, boolean preview) throws Exception {
+        javaModules.configure(paths, patch, reads, exports, roots);
+        enablePreview = preview;
+    }
+    String moduleMetadata() throws Exception { return javaModules.metadata(project); }
     private boolean instrumentationEnabled;
     private boolean projectReopened;
     private boolean configurationReused;
@@ -174,6 +182,26 @@ public final class WorkerApplication implements IApplication {
         final int characterEnd;
         final String message;
 
+        ProblemDiagnostic(boolean test, String message) {
+            this.resource = test ? "test-src/" : "src/";
+            this.line = this.characterStart = this.characterEnd = -1;
+            this.severity = IMarker.SEVERITY_ERROR;
+            this.message = message;
+        }
+
+        static List<ProblemDiagnostic> errors(IProject project) throws CoreException {
+            List<ProblemDiagnostic> errors = new ArrayList<>(ProcessorMessager.errors(project));
+            // No file marker survives for these errors. Retry the failed batch in
+            // the private workspace so an unrelated edit cannot clear the failure.
+            if (!errors.isEmpty()) BuildObservation.retryInputs(project);
+            for (IMarker marker : project.findMarkers(IMarker.PROBLEM, true, IResource.DEPTH_INFINITE)) {
+                if (marker.getAttribute(IMarker.SEVERITY, -1) == IMarker.SEVERITY_ERROR) {
+                    errors.add(new ProblemDiagnostic(marker));
+                }
+            }
+            return errors;
+        }
+
         ProblemDiagnostic(IMarker marker) throws CoreException {
             this.resource = marker.getResource().getProjectRelativePath().toString();
             this.line = marker.getAttribute(IMarker.LINE_NUMBER, -1);
@@ -233,7 +261,8 @@ public final class WorkerApplication implements IApplication {
             workspace = ResourcesPlugin.getWorkspace();
             emit("{\"ok\":true,\"status\":\"ready\",\"workspace_project_state\":"
                     + json(modules.reopened ? "reopened" : "created")
-                    + ",\"configuration_reused\":" + modules.reopened + "}");
+                    + ",\"configuration_reused\":" + modules.reopened
+                    + ",\"module_metadata\":" + modules.moduleMetadata() + "}");
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
                 for (String line; (line = reader.readLine()) != null;) if (!handle(line)) return EXIT_OK;
             }
@@ -271,6 +300,9 @@ public final class WorkerApplication implements IApplication {
         try {
             String aptProcessorsFile = arguments.get("apt-processors-file");
             String testClasspathFile = arguments.get("test-classpath-file");
+            configureModules(arguments.get("module-path-file"), arguments.get("patch-module"),
+                    arguments.get("add-reads-file"), arguments.get("add-exports-file"),
+                    arguments.get("add-modules-file"), Boolean.parseBoolean(arguments.get("enable-preview")));
             initialize(
                     Paths.get(systemLibrariesFile),
                     sourceEncoding,
@@ -401,6 +433,10 @@ public final class WorkerApplication implements IApplication {
             javaProject.setOutputLocation(output.getFullPath(), monitor);
         }
 
+        // Module discovery depends on the language level. Configure it before
+        // resolving classpath entries, not after a Java-8 model was cached.
+        configureCompilerOptions(sourceLevel, methodParameters, aptProcessorsFile);
+        javaModules.prepare(project);
         List<IClasspathEntry> classpath = new ArrayList<>();
         Set<String> testsIncluded = new LinkedHashSet<>();
         if (testClasspathFile != null) {
@@ -423,7 +459,7 @@ public final class WorkerApplication implements IApplication {
                     classpath.add(JavaCore.newProjectEntry(
                             new org.eclipse.core.runtime.Path("/" + value.substring(8)),
                             new org.eclipse.jdt.core.IAccessRule[0], false,
-                            new IClasspathAttribute[] {JavaCore.newClasspathAttribute("without_test_code", Boolean.toString(!testsIncluded.contains(value.substring(8))))}, false));
+                            javaModules.attributes(value, project, JavaCore.newClasspathAttribute("without_test_code", Boolean.toString(!testsIncluded.contains(value.substring(8))))), false));
                     continue;
                 }
                 Path entry = Paths.get(value);
@@ -431,7 +467,7 @@ public final class WorkerApplication implements IApplication {
                         org.eclipse.core.runtime.Path.fromOSString(
                                 entry.toAbsolutePath().normalize().toString()),
                         null,
-                        null));
+                        null, new org.eclipse.jdt.core.IAccessRule[0], javaModules.attributes(value, project), false));
             }
         }
         if (testClasspathFile != null) {
@@ -470,14 +506,14 @@ public final class WorkerApplication implements IApplication {
                     if (mainProjects.contains(value.substring(14))) continue;
                     classpath.add(JavaCore.newProjectEntry(
                             new org.eclipse.core.runtime.Path("/" + value.substring(14)),
-                            new org.eclipse.jdt.core.IAccessRule[0], false, testAttributes, false));
+                            new org.eclipse.jdt.core.IAccessRule[0], false, javaModules.attributes("project:" + value.substring(14), project, testAttributes), false));
                     continue;
                 }
                 if (value.startsWith("project:")) {
                     classpath.add(JavaCore.newProjectEntry(
                             new org.eclipse.core.runtime.Path("/" + value.substring(8)),
                             new org.eclipse.jdt.core.IAccessRule[0], false,
-                            new IClasspathAttribute[] {testAttributes[0], JavaCore.newClasspathAttribute("without_test_code", "true")}, false));
+                            javaModules.attributes(value, project, testAttributes[0], JavaCore.newClasspathAttribute("without_test_code", "true")), false));
                     continue;
                 }
                 Path entry = Paths.get(value);
@@ -487,7 +523,7 @@ public final class WorkerApplication implements IApplication {
                         null,
                         null,
                         new org.eclipse.jdt.core.IAccessRule[0],
-                        testAttributes,
+                        javaModules.attributes(value, project, testAttributes),
                         false));
             }
             testModelConfigured = true;
@@ -501,6 +537,13 @@ public final class WorkerApplication implements IApplication {
             javaProject.setRawClasspath(desiredClasspath, monitor);
         }
 
+        if (aptProcessorsFile != null) {
+            configureApt(aptProcessorsFile);
+        }
+        pendingDeletedSourceUnits.clear();
+    }
+
+    private void configureCompilerOptions(String sourceLevel, boolean methodParameters, Path aptProcessorsFile) {
         Map<String, String> options = new LinkedHashMap<>(JavaCore.getOptions());
         options.putAll(javaProject.getOptions(false));
         // This worker compiles code; IDE-style warning/info diagnostics are
@@ -525,7 +568,7 @@ public final class WorkerApplication implements IApplication {
         options.put(
                 JavaCore.COMPILER_CODEGEN_METHOD_PARAMETERS_ATTR,
                 methodParameters ? JavaCore.GENERATE : JavaCore.DO_NOT_GENERATE);
-        options.put(JavaCore.COMPILER_PB_ENABLE_PREVIEW_FEATURES, JavaCore.DISABLED);
+        options.put(JavaCore.COMPILER_PB_ENABLE_PREVIEW_FEATURES, enablePreview ? JavaCore.ENABLED : JavaCore.DISABLED);
         // Set the compiler's APT switch with the rest of its options; enabling
         // AptConfig later can leave JavaProject reading an older preference node.
         options.put(CompilerOptions.OPTION_Process_Annotations,
@@ -533,10 +576,6 @@ public final class WorkerApplication implements IApplication {
         if (!javaProject.getOptions(false).equals(options)) {
             javaProject.setOptions(options);
         }
-        if (aptProcessorsFile != null) {
-            configureApt(aptProcessorsFile);
-        }
-        pendingDeletedSourceUnits.clear();
     }
 
     private Set<String> sourceUnits() throws IOException {
@@ -707,11 +746,37 @@ public final class WorkerApplication implements IApplication {
             emit("{\"ok\":true}");
             return true;
         }
-        if (line.startsWith("LOMBOK_CONFIG\t")) {
+        if (line.equals("MODULE_PACKAGES")) {
             try {
-                Path mapping = Paths.get(new String(Base64.getDecoder().decode(
-                        line.substring("LOMBOK_CONFIG\t".length())), StandardCharsets.UTF_8));
-                emit(LombokConfigurationBridge.configure(mapping));
+                String packages = modules != null ? modules.modulePackages()
+                        : "{" + json(projectName) + ":" + JavaModuleSupport.runtimePackages(project) + "}";
+                emit("{\"ok\":true,\"modules\":" + packages + "}");
+            } catch (Exception exception) {
+                exception.printStackTrace(System.err);
+                emitError("MODULE_PACKAGES_FAILED", exception.toString());
+            }
+            return true;
+        }
+        if (line.startsWith("APT_SOURCE_PATH\t") || line.equals("APT_SOURCE_INPUTS")) {
+            try {
+                if (line.equals("APT_SOURCE_INPUTS")) emit(SourcePathFiler.inputs());
+                else emit(SourcePathFiler.configure(Paths.get(new String(Base64.getDecoder().decode(
+                        line.substring("APT_SOURCE_PATH\t".length())), StandardCharsets.UTF_8))));
+            } catch (Exception exception) {
+                exception.printStackTrace(System.err);
+                emitError("APT_SOURCE_PATH_FAILED", exception.toString());
+            }
+            return true;
+        }
+        if (line.startsWith("LOMBOK_CONFIG\t") || line.equals("LOMBOK_CONFIG_STATE")) {
+            try {
+                if (line.equals("LOMBOK_CONFIG_STATE")) {
+                    emit(LombokConfigurationBridge.state());
+                } else {
+                    Path mapping = Paths.get(new String(Base64.getDecoder().decode(
+                            line.substring("LOMBOK_CONFIG\t".length())), StandardCharsets.UTF_8));
+                    emit(LombokConfigurationBridge.configure(mapping));
+                }
             } catch (Exception exception) {
                 exception.printStackTrace(System.err);
                 emitError("LOMBOK_CONFIGURATION_FAILED", exception.toString());
@@ -1005,6 +1070,8 @@ public final class WorkerApplication implements IApplication {
             NullProgressMonitor buildMonitor,
             ActiveBuild active,
             List<String> touchedSources) throws Exception {
+        SourcePathFiler.beginBuild();
+        ProcessorMessager.beginBuild();
         BuildDecisionTrace.begin();
         try {
             buildWithTrace(buildKind, requestedKind, buildMonitor, active, touchedSources);
@@ -1074,14 +1141,7 @@ public final class WorkerApplication implements IApplication {
         List<String> deleted = outputs.paths(true, true);
 
         long diagnosticsStarted = System.nanoTime();
-        IMarker[] markers = project.findMarkers(
-                IMarker.PROBLEM, true, IResource.DEPTH_INFINITE);
-        List<ProblemDiagnostic> errorDiagnostics = new ArrayList<>();
-        for (IMarker marker : markers) {
-            if (marker.getAttribute(IMarker.SEVERITY, -1) == IMarker.SEVERITY_ERROR) {
-                errorDiagnostics.add(new ProblemDiagnostic(marker));
-            }
-        }
+        List<ProblemDiagnostic> errorDiagnostics = ProblemDiagnostic.errors(project);
         Collections.sort(errorDiagnostics);
 
         List<ProblemDiagnostic> selectedDiagnostics = errorDiagnostics.subList(
@@ -1296,12 +1356,13 @@ public final class WorkerApplication implements IApplication {
         workspace.save(true, monitor);
     }
 
-    private void emitReady() {
+    private void emitReady() throws Exception {
         if (configurationReused) {
             emit("{\"ok\":true,\"status\":\"ready\","
                     + "\"workspace_project_state\":\"reopened\","
                     + "\"configuration_reused\":true,"
-                    + "\"diagnostic_selection_policy\":\"errors_only\"}");
+                    + "\"diagnostic_selection_policy\":\"errors_only\","
+                    + "\"module_metadata\":{" + json(projectName) + ":" + moduleMetadata() + "}}");
             return;
         }
         int builderCount = 0;
@@ -1317,6 +1378,7 @@ public final class WorkerApplication implements IApplication {
         IFolder source = project.getFolder("src");
         java.net.URI sourceLocation = source.getLocationURI();
         emit("{\"ok\":true,\"status\":\"ready\","
+                + "\"module_metadata\":{" + json(projectName) + ":" + moduleMetadata() + "},"
                 + "\"configuration_reused\":false,"
                 + "\"diagnostic_selection_policy\":\"errors_only\","
                 + "\"application_id\":\"net.jolink.runtime.jdt.worker\","
@@ -1422,7 +1484,7 @@ public final class WorkerApplication implements IApplication {
         return "UNKNOWN";
     }
 
-    private static String jsonNullable(String value) {
+    static String jsonNullable(String value) {
         return value == null ? "null" : json(value);
     }
 

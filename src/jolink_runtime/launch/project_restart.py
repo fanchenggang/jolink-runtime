@@ -11,13 +11,37 @@ from typing import Any
 from ..core.models import RuntimeResult
 from ..adapters.java.process_manager import ProcessStartCancelledError, ProcessStartupError
 from .contracts import LaunchErrorCode, LaunchPhase, RuntimeProcessState
+from .compiler_profile import compiler_check_warnings
 from .project_launcher import ProjectLaunchRequest
 from .controller import LaunchCancelled, LaunchContext, LaunchControlError, LaunchPipelineFailure
-from .jdt_compile_session import JdtCompileError, PersistentJdtCompileSession
-from .jdt_launch_service import JdtLaunchService
+from .jdt_compile_session import JdtCompileError
 from .project_session import JavaProjectSession, ProjectSessionError
 from .startup_timing import StartupTimings
 from .toolchain import java_executable_path
+
+
+def restart_request(request, action):
+    """Apply caller overrides before choosing reuse or a fresh project launch."""
+    changes = {}
+    home = getattr(action, "java_home", None)
+    if home is not None:
+        changes["java_home"] = Path(home).expanduser().resolve(strict=False)
+    for name in ("app_args", "vm_args"):
+        value = getattr(action, name)
+        if value is not None:
+            changes[name] = tuple(value)
+    if action.ready_port > 0:
+        changes.update(ready_port=action.ready_port,
+                       startup_wait_timeout_seconds=action.startup_wait_timeout_seconds)
+    if "jdwp_port" in getattr(action, "_launch_overrides", ()):
+        changes["jdwp_port"] = action.jdwp_port
+    if "ready_http" in getattr(action, "_launch_overrides", ()):
+        changes["ready_http"] = action.ready_http
+    if "ready_http" in changes or "ready_port" in changes:
+        from .http_readiness import parse_ready_http
+        changes["ready_http"], changes["ready_port"] = parse_ready_http(
+            changes.get("ready_http", getattr(request, "ready_http", None)), changes.get("ready_port", request.ready_port))
+    return replace(request, **changes) if changes else request
 
 
 def start_project_restart(runtime, action):
@@ -26,27 +50,15 @@ def start_project_restart(runtime, action):
     with runtime._project_state_lock:
         prepared = runtime._project_update_plans.get(attempt_id)
         session = runtime._project_sessions.get(attempt_id)
-    request = runtime._last_project_request
-    home = getattr(action, "java_home", None)
-    if home is not None:
-        request = replace(request, java_home=Path(home).expanduser().resolve(strict=False))
-        if prepared is not None:
-            prepared = replace(prepared, request=replace(prepared.request, java_home=request.java_home))
-    if "ready_http" in getattr(action, "_launch_overrides", ()):
-        request = replace(request, ready_http=action.ready_http, ready_port=action.ready_port or request.ready_port)
-        if prepared is not None:
-            prepared = replace(prepared, request=request)
-    if "ready_port" in getattr(action, "_launch_overrides", ()):
-        from .http_readiness import parse_ready_http
-        try:
-            parse_ready_http(request.ready_http, action.ready_port or request.ready_port)
-        except ValueError as error:
-            return RuntimeResult(ok=False, error=str(error), data={
-                "error_code": "INVALID_ARGUMENT", "argument": "ready_port"})
-    # A stopped/unavailable session or changed build model uses the existing
-    # launch path, including its Probe cache refresh and persistent workspace.
-    if (prepared is None or session is None or not session.refresh_compile_ready()
-            or JdtLaunchService.configuration_rejection(prepared) is not None):
+    try:
+        request = restart_request(runtime._last_project_request, action)
+    except ValueError as error:
+        return RuntimeResult(ok=False, error=str(error), data={"error_code": "INVALID_ARGUMENT", "argument": "ready_port"})
+    if prepared is not None and request is not runtime._last_project_request:
+        prepared = replace(prepared, request=request)
+    # A stopped/unavailable session uses launch. A live session resolves changes
+    # before deciding whether its compiler actually needs replacing.
+    if prepared is None or session is None or not session.refresh_compile_ready():
         result = runtime.restart_project(action, request)
         result.data["apply_method"] = "restart"
         return result
@@ -66,26 +78,46 @@ def application_jdk_changed(prepared):
     return os.path.normcase(str(selected)) != os.path.normcase(str(current))
 
 
+def await_project_restart(runtime, initial, attempt, *, reason, timing, started):
+    """Observe either a compiled restart or a refreshed Build World through readiness."""
+    from .application_wait import application_waiter
+
+    payload = {"ok": initial.ok, **initial.data}
+    if initial.error:
+        payload["error"] = initial.error
+    # Keep the original reload observable when a refreshed model creates a new
+    # project session. This is the same launch id already returned by the controller.
+    if payload.get("attempt_id"):
+        attempt.result_data["attempt_id"] = payload["attempt_id"]
+    waiter = application_waiter(runtime, "launch", payload)
+    if waiter is not None:
+        while waiter.pending():
+            time.sleep(0.05)
+        payload = waiter.result()
+    applied = bool(payload.get("ok") and payload.get("launch_phase") in {"runtime_active", "completed"})
+    attempt.applied = applied
+    attempt.startup_ms = round((time.monotonic() - started) * 1000, 1)
+    payload.pop("active_operation", None)
+    payload.pop("last_reload", None)
+    error = str(payload.pop("error", ""))
+    ok = bool(payload.pop("ok", False))
+    return RuntimeResult(ok=ok, error=error, data={
+        **payload, **timing, "status": "restarted" if applied and payload.get("launch_phase") != "completed" else payload.get("status", "failed"),
+        "applied": applied, "apply_method": "restart", "restart_reason": reason,
+        "persistence": "jdt_workspace", "restart_loses_update": False,
+    })
+
+
 def restart_compiled(runtime, action, *, attempt_id, prepared, session):
     """Replace the JVM only; the caller has already compiled its source delta."""
-    request = prepared.request
-    if action.ready_port > 0:
-        request = replace(request, ready_port=action.ready_port,
-                          startup_wait_timeout_seconds=action.startup_wait_timeout_seconds)
-    if "jdwp_port" in getattr(action, "_launch_overrides", ()):
-        request = replace(request, jdwp_port=action.jdwp_port)
-    if "ready_http" in getattr(action, "_launch_overrides", ()):
-        request = replace(request, ready_http=action.ready_http)
-    from .http_readiness import parse_ready_http
-    http, port = parse_ready_http(request.ready_http, request.ready_port)
-    request = replace(request, ready_http=http, ready_port=port)
+    request = restart_request(prepared.request, action)
     plan = prepared.jvm_plan
     if request.java_home is not None:
         plan = replace(plan, java_executable=java_executable_path(request.java_home))
-    if action.app_args is not None:
-        plan = replace(plan, program_args=tuple(action.app_args))
-    if action.vm_args is not None:
-        plan = replace(plan, jvm_args=tuple(action.vm_args))
+    if request.app_args is not None:
+        plan = replace(plan, program_args=request.app_args)
+    if request.vm_args is not None:
+        plan = replace(plan, jvm_args=request.vm_args)
     prepared = replace(prepared, jvm_plan=plan, request=request)
     with runtime._project_state_lock:
         runtime._preserve_project_sessions.add(attempt_id)
@@ -123,6 +155,9 @@ def _launch_compiled(
             attempt_directory
         )
         runtime._project_sessions[context.attempt_id] = session
+        runtime._project_warnings[context.attempt_id] = compiler_check_warnings(
+            retained.jdt_build_world_plan.skipped_compiler_checks
+        )
     session.retain_directory(attempt_directory)
     try:
         context.transition(LaunchPhase.RESOLVING_BUILD)
@@ -134,11 +169,14 @@ def _launch_compiled(
                 "The requested generation disappeared before restart.",
             )
         session.generations.verify_generation(current)
-        classpath = list(retained.jvm_plan.classpath)
+        field = "module_path" if retained.jvm_plan.module_name else "classpath"
+        classpath = list(getattr(retained.jvm_plan, field))
         classpath[retained.generation_classpath_index] = (
             current.output_directory
         )
-        plan = replace(retained.jvm_plan, classpath=tuple(classpath))
+        plan = replace(retained.jvm_plan, **{field: tuple(classpath)},
+                       runtime_module_packages=(session.compile_session.capture_runtime_module_packages()
+                                                if retained.jvm_plan.module_name else {}))
         plan, command = runtime._project_pipeline.materialize_command(
             plan,
             jdwp_port=request.jdwp_port,
@@ -241,7 +279,7 @@ def _launch_compiled(
         context.check_cancelled()
         session.generations.mark_runtime_current()
         compiler = session.compile_session
-        if isinstance(compiler, PersistentJdtCompileSession):
+        if compiler is not None:
             try:
                 compiler.reset_publication_baseline(
                     current.output_directory

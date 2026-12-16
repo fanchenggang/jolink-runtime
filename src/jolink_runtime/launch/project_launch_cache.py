@@ -19,10 +19,13 @@ from .jdt_workspace_store import jolink_cache_root
 from .toolchain import JavaToolchainCandidate
 from .gradle_probe import environment_input_stamps as _environment_inputs
 from .configuration_inputs import build_configuration_stamps
+from .gradle_module_world import dormant_language_roots, mixed_sources_present
+from .probe_configuration import recorded_configuration_inputs, recorded_probe_inputs
 from .idea_environment import build_preferences_key
 
 
-_SCHEMA = "jolink.project-launch-cache.v12"
+def _schema(build_system):
+    return "jolink.project-launch-cache.v35" if build_system == "maven" else "jolink.project-launch-cache.v29"
 
 
 def _path(value: Any) -> Path:
@@ -115,6 +118,7 @@ class CachedProjectLaunch:
 
 class ProjectLaunchCache:
     def __init__(self, root: Path | None = None) -> None:
+        self.last_miss_details = {}
         self.root = (
             root.expanduser().resolve(strict=False)
             if root is not None
@@ -131,6 +135,12 @@ class ProjectLaunchCache:
         ).hexdigest()[:24]
         return self.root / key / "build-world.json"
 
+    def configuration_inputs(self, project_root: Path, launch_name: str) -> tuple[Path, ...]:
+        return recorded_configuration_inputs(self._file(project_root, launch_name), "configuration_stamps")
+
+    def gradle_probe_inputs(self, project_root, launch_name):
+        return recorded_probe_inputs(self._file(project_root, launch_name), "configuration_stamps", _schema("gradle"))
+
     def load(
         self,
         *,
@@ -141,11 +151,12 @@ class ProjectLaunchCache:
         startup_wait_timeout_seconds: float,
         build_preferences: Mapping[str, Any] | None = None,
     ) -> CachedProjectLaunch | None:
+        self.last_miss_details = {}
         path = self._file(project_root, intent.launch_name)
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if (
-                raw.get("schema") != _SCHEMA
+                raw.get("schema") != _schema(build_system)
                 or raw.get("build_system") != build_system
             ):
                 return None
@@ -166,12 +177,21 @@ class ProjectLaunchCache:
                     *(Path(m["module_root"]) / "pom.xml" for m in plan_raw.get("modules", ())),
                 )))
             configuration = raw.get("configuration_stamps")
-            if configuration is None or configuration != build_configuration_stamps(
-                project_root, build_system, inputs
-            ):
+            if mixed_sources_present(dormant_language_roots(plan_raw.get("modules", ()))):
+                return None
+            from .configuration_inputs import changed_inputs
+            current = build_configuration_stamps(project_root, build_system, inputs)
+            if configuration != current:
+                self.last_miss_details = changed_inputs(configuration, current)
                 return None
             from .configuration_inputs import preparation_stamps
-            if raw.get("preparation_stamps", {}) != preparation_stamps(plan_raw.get("preparation_inputs", ()), plan_raw.get("preparation_roots", ()), plan_raw.get("preparation_resource_sets", ())):
+            baseline = raw.get("preparation_stamps", {})
+            prepared = preparation_stamps(plan_raw.get("preparation_inputs", ()), plan_raw.get("preparation_roots", ()),
+                                              plan_raw.get("preparation_resource_sets", ()),
+                                              plan_raw.get("preparation_named_outputs", ()), baseline,
+                                              plan_raw.get("preparation_generated_roots", ()))
+            if baseline != prepared:
+                self.last_miss_details = changed_inputs(baseline, prepared)
                 return None
             if build_system == "gradle" and plan_raw.get("modules"):
                 if raw.get("gradle_environment") != _environment_inputs(raw.get("gradle_environment", ())):
@@ -179,6 +199,7 @@ class ProjectLaunchCache:
             resource_roots = _paths(plan_raw.get("resource_roots"))
             jdt_plan = JdtBuildWorldPlan(
                 configuration_stamps=dict(configuration),
+                preparation_baseline=raw.get("preparation_stamps", {}),
                 project_root=_path(plan_raw["project_root"]).resolve(strict=False),
                 module_root=_path(plan_raw["module_root"]).resolve(strict=False),
                 source_roots=_paths(plan_raw["source_roots"]),
@@ -186,13 +207,25 @@ class ProjectLaunchCache:
                 processor_entries=_paths(plan_raw["processor_entries"]),
                 processor_names=tuple(plan_raw.get("processor_names", ())),
                 processor_options=dict(plan_raw.get("processor_options", {})),
+                module_name=plan_raw.get("module_name"),
+                module_descriptor=Path(plan_raw["module_descriptor"]) if plan_raw.get("module_descriptor") else None,
+                module_path=_paths(plan_raw.get("module_path", ())),
+                patch_module=plan_raw.get("patch_module"),
+                add_reads=tuple(plan_raw.get("add_reads", ())),
+                add_exports=tuple(plan_raw.get("add_exports", ())),
                 preparation_inputs=_paths(plan_raw.get("preparation_inputs", ())),
+                preparation_named_outputs=_paths(plan_raw.get("preparation_named_outputs", ())),
+                preparation_generated_roots=_paths(plan_raw.get("preparation_generated_roots", ())),
                 preparation_roots=_paths(plan_raw.get("preparation_roots", ())),
                 preparation_resource_sets=tuple(plan_raw.get("preparation_resource_sets", ())),
                 lombok_entries=_paths(plan_raw["lombok_entries"]),
                 target_java_home=_path(plan_raw["target_java_home"]),
                 source_encoding=str(plan_raw["source_encoding"]),
                 source_level=int(plan_raw["source_level"]),
+                generated_source_directory=_path(plan_raw["generated_source_directory"])
+                    if plan_raw.get("generated_source_directory") else None,
+                processor_source_roots=_paths(plan_raw["processor_source_roots"])
+                    if plan_raw.get("processor_source_roots") is not None else None,
                 target_level=int(plan_raw["target_level"]),
                 fingerprint=str(plan_raw["fingerprint"]),
                 compilation_configuration=dict(plan_raw["compilation_configuration"]),
@@ -227,6 +260,10 @@ class ProjectLaunchCache:
                 java_executable=runtime_jdk.java_executable,
                 classpath=_paths(jvm_raw["classpath"]),
                 main_class=str(jvm_raw["main_class"]),
+                module_name=jvm_raw.get("module_name"),
+                module_launch=jvm_raw.get("module_launch"),
+                module_path=_paths(jvm_raw.get("module_path", ())),
+                module_arguments=tuple(jvm_raw.get("module_arguments", ())),
                 working_directory=_path(jvm_raw["working_directory"]),
                 jvm_args=tuple(str(value) for value in jvm_raw["jvm_args"]),
                 program_args=tuple(
@@ -270,10 +307,11 @@ class ProjectLaunchCache:
         build_preferences: Mapping[str, Any] | None = None,
     ) -> None:
         target = self._file(project_root, intent.launch_name)
-        from .configuration_inputs import preparation_stamps
+        from .configuration_inputs import plan_preparation_stamps
         value = {
-            "schema": _SCHEMA,
-            "preparation_stamps": preparation_stamps(jdt_plan.preparation_inputs, jdt_plan.preparation_roots, jdt_plan.preparation_resource_sets),
+            "schema": _schema(build_system),
+            "preparation_stamps": (plan_preparation_stamps(jdt_plan) if jdt_plan.preparation_baseline is None
+                                   else jdt_plan.preparation_baseline),
             "configuration_stamps": jdt_plan.configuration_stamps if jdt_plan.configuration_stamps is not None
                 else build_configuration_stamps(project_root, build_system, jdt_plan.configuration_inputs),
             "gradle_environment": _environment_inputs(jdt_plan.configuration_environment_names)
@@ -294,6 +332,10 @@ class ProjectLaunchCache:
             "jvm_plan": {
                 "classpath": [str(path) for path in jvm_plan.classpath],
                 "main_class": jvm_plan.main_class,
+                "module_name": jvm_plan.module_name,
+                "module_launch": jvm_plan.module_launch,
+                "module_path": [str(p) for p in jvm_plan.module_path],
+                "module_arguments": list(jvm_plan.module_arguments),
                 "working_directory": str(jvm_plan.working_directory),
                 "jvm_args": list(jvm_plan.jvm_args),
                 "program_args": list(jvm_plan.program_args),
@@ -317,6 +359,10 @@ class ProjectLaunchCache:
                 "target_java_home": str(jdt_plan.target_java_home),
                 "source_encoding": jdt_plan.source_encoding,
                 "source_level": jdt_plan.source_level,
+                "generated_source_directory": str(jdt_plan.generated_source_directory)
+                    if jdt_plan.generated_source_directory is not None else None,
+                "processor_source_roots": [str(p) for p in jdt_plan.processor_source_roots]
+                    if jdt_plan.processor_source_roots is not None else None,
                 "target_level": jdt_plan.target_level,
                 "fingerprint": jdt_plan.fingerprint,
                 "compilation_configuration": jdt_plan.compilation_configuration,
@@ -346,9 +392,17 @@ class ProjectLaunchCache:
                 "modules": jdt_plan.modules,
                 "processor_names": jdt_plan.processor_names,
                 "processor_options": jdt_plan.processor_options,
+                "module_name": jdt_plan.module_name,
+                "module_descriptor": str(jdt_plan.module_descriptor) if jdt_plan.module_descriptor is not None else None,
+                "module_path": [str(p) for p in jdt_plan.module_path],
+                "patch_module": jdt_plan.patch_module,
+                "add_reads": list(jdt_plan.add_reads),
+                "add_exports": list(jdt_plan.add_exports),
                 "preparation_inputs": [str(p) for p in jdt_plan.preparation_inputs],
                 "preparation_roots": [str(p) for p in jdt_plan.preparation_roots],
                 "preparation_resource_sets": jdt_plan.preparation_resource_sets,
+                "preparation_named_outputs": [str(p) for p in getattr(jdt_plan, "preparation_named_outputs", ())],
+                "preparation_generated_roots": [str(p) for p in getattr(jdt_plan, "preparation_generated_roots", ())],
                 "resource_fingerprint": jdt_plan.resource_fingerprint,
             },
         }

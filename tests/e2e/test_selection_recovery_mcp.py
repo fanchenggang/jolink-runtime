@@ -65,10 +65,9 @@ def test_reactor_jdk_and_selector_recovery(tmp_path):
                     other.unlink()
 
                 for target in (root, app):
-                    failed = await run(session, target, selection, **known)
-                    _assert_retry(failed, app, ["example.ReadyTest#resource"], java, java)
-                    retry = dict(failed["retry_arguments"])
-                    passed = await run(session, retry.pop("project_path"), retry.pop("tests"), **retry)
+                    passed = await run(session, target, selection, **known)
+                    assert passed.get("ok"), repr(passed)
+                    assert passed["preparation"].get("resolved_selectors", {}).get(selection[0]) == "example.ReadyTest#resource", passed
                     assert passed["passed"] and passed["passed_count"] == 1, passed
                 try:
                     result = await call(session, "java_application", **launch, **known)

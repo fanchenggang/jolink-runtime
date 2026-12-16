@@ -32,6 +32,9 @@ def test_gradle_modules_mcp_launch_reload_test_and_reopen(tmp_path: Path, dsl: s
         pytest.skip("JUnit4/Hamcrest fixture dependencies are required")
     project = tmp_path / "Gradle 模块 workspace"
     project.mkdir()
+    # Exercise an actual forked daemon: on Gradle 6.9.4 the init-script JVM
+    # properties can be empty although the invocation's -D flags are present.
+    (project / "gradle.properties").write_text("org.gradle.jvmargs=-Xmx512m -XX:+UseParallelGC\n")
     launcher = project / ("gradlew.bat" if os.name == "nt" else "gradlew")
     launcher.write_text(
         f'@call "{gradle}" %*\r\n'
@@ -53,7 +56,7 @@ def test_gradle_modules_mcp_launch_reload_test_and_reopen(tmp_path: Path, dsl: s
     (project / ("build" + suffix)).write_text(
         'subprojects { apply(plugin = "java-library")\n extensions.configure<JavaPluginExtension> { sourceCompatibility = JavaVersion.VERSION_1_8; targetCompatibility = JavaVersion.VERSION_1_8 }\n}\n'
         if kotlin
-        else "subprojects { apply plugin: 'java-library'; java { sourceCompatibility = '8'; targetCompatibility = '8' } }\n"
+        else "subprojects { apply plugin: 'java-library'; java { sourceCompatibility = JavaVersion.VERSION_1_8; targetCompatibility = JavaVersion.VERSION_1_8 } }\n"
     )
     for name in ("base", "core", "app", "runtime", "unused", "testkit"):
         (project / name / "src/main/java/example").mkdir(parents=True)
@@ -131,11 +134,35 @@ public static void main(String[] args) throws Exception {
  org.junit.Assert.assertEquals("persisted", System.getenv("FIXTURE_VALUE"));
 }}""")
     with app_build.open("a") as stream:
+        if headless and not kotlin:
+            # As in Kotlin's top-level task providers, evaluated after
+            # registration. Observing Test.environment must not realize test early.
+            stream.write("""
+def lateProducer
+tasks.named('test') {
+ if (lateProducer == null) throw new GradleException('test realized during build script evaluation')
+ dependsOn(lateProducer)
+}
+lateProducer = tasks.register('lateProducer')
+""")
         stream.write(
             'tasks.withType<Test> { systemProperty("fixture.property", "from-gradle"); environment("FIXTURE_VALUE", "persisted") }\n'
             if kotlin
             else "test { systemProperty 'fixture.property', 'from-gradle'; environment 'FIXTURE_VALUE', 'persisted' }\n"
         )
+        if headless and not kotlin:
+            # The SourceSet and JavaCompile are independent filters. Invalid
+            # files visible under a root but not in the task must not enter JDT.
+            stream.write("""
+sourceSets.main.java.include 'example/**', 'module-info.java'
+compileJava { include '**/*.java'; exclude 'module-info.java' }
+compileTestJava { exclude '**/IgnoredTest.java' }
+""")
+            for rel in ("main/java/module-info.java", "main/java/other/NotSelected.java",
+                        "test/java/example/IgnoredTest.java"):
+                invalid = project / "app/src" / rel
+                invalid.parent.mkdir(parents=True, exist_ok=True)
+                invalid.write_text("this is not a compilable Java source")
     port, debug = reserve_local_port(), reserve_local_port()
     (project / ".run").mkdir()
     (project / ".run/App.xml").write_text(
@@ -146,6 +173,8 @@ public static void main(String[] args) throws Exception {
         (project / ".run").rmdir()
     env = {
         **os.environ,
+        "FIXTURE_VALUE": "inherited before project override",
+        "FIXTURE_INHERITED": "do not freeze ordinary host environment",
         "XDG_CACHE_HOME": str(tmp_path / "cache"),
         "GRADLE_ARGS": "--offline",
     }
@@ -154,6 +183,14 @@ public static void main(String[] args) throws Exception {
         alias.symlink_to(project, target_is_directory=True)
     except OSError:
         alias = project
+
+    def native_outputs():
+        return {
+            p: p.stat().st_mtime_ns
+            for name in ("base", "core", "app", "runtime", "testkit", "unused")
+            for folder in ("classes", "libs")
+            for p in (project / name / "build" / folder).rglob("*") if p.is_file()
+        }
 
     async def scenario():
         for cycle in range(3):
@@ -207,6 +244,11 @@ public static void main(String[] args) throws Exception {
 
                     baseline = await run_test()
                     assert baseline.get("passed") is True, json.dumps(baseline)
+                    if headless:
+                        cache = next((tmp_path / "cache").rglob("build-world.json"))
+                        overrides = json.loads(cache.read_text())["world"]["runner_environment"]
+                        assert overrides["FIXTURE_VALUE"] == "persisted"
+                        assert "FIXTURE_INHERITED" not in overrides
                     warm = await run_test()
                     assert warm.get("passed") is True, warm
                     assert warm["compiled_source_count"] == 0, warm
@@ -221,6 +263,7 @@ public static void main(String[] args) throws Exception {
                             base.write_text(original)
                             recovered = await run_test()
                             assert recovered.get("passed") is True, recovered
+                        assert not native_outputs()
                         # api is exported by Gradle; implementation must not be visible to app.
                         core_build = project / "core" / ("build" + suffix)
                         old = core_build.read_text()
@@ -234,6 +277,11 @@ public static void main(String[] args) throws Exception {
                         )
                         invisible = await run_test()
                         assert invisible.get("ok") is False, invisible
+                        # A new build configuration with invalid Java triggers the one
+                        # cold Gradle retry. Its upstream classes can remain on disk.
+                        failure = await call("java_fast_test", {"action": "result", "test_run_id": invisible["test_run_id"]})
+                        assert failure.get("gradle_error_code") == "GRADLE_NATIVE_COMPILE_FAILED", failure
+                        after_retry = native_outputs()
                         app.write_text(app_original)
                         core_build.write_text(old)
                         recovered = await run_test()
@@ -341,9 +389,8 @@ public static void main(String[] args) throws Exception {
                     raw["jdt_plan"]["project_root"] = str(alias)
                     raw["jdt_plan"]["module_root"] = str(alias / "app")
                     cached.write_text(json.dumps(raw))
-        for name in ("base", "core", "app", "runtime", "unused"):
-            assert not (project / name / "build/classes").exists()
-            assert not (project / name / "build/libs").exists()
+        # Recovery, launch, reload and reopened workspaces must stay on JDT.
+        assert native_outputs() == after_retry
         assert (project / "base/build/resources/main/base.txt").read_text() == "upstream-resource"
         assert not (project / "unused/build").exists()
 

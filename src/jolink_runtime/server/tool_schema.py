@@ -385,7 +385,7 @@ JAVA_RUNTIME_INPUT_SCHEMA = {
             "uniqueItems": True,
             "items": {"type": "string", "minLength": 1},
             "description": (
-                "Explicit Fast Test selectors as fully qualified Class or "
+                "Explicit Fast Test selectors as unique simple or fully qualified Class or "
                 "Class#method. Fast Test v1 supports JUnit 4/5 and TestNG."
             ),
         },
@@ -437,7 +437,7 @@ PUBLIC_APPLICATION_ACTIONS = (
     "stop",
     "detach",
 )
-PUBLIC_FAST_TEST_ACTIONS = ("run", "cancel", "result", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record")
+PUBLIC_FAST_TEST_ACTIONS = ("run", "cancel", "result", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record", "affected", "verification_report")
 PUBLIC_STATUS_ACTIONS = ("processes", "status", "logs", "wait")
 PUBLIC_DEBUGGER_ACTIONS = (
     "breakpoint",
@@ -513,7 +513,8 @@ JAVA_APPLICATION_INPUT_SCHEMA["properties"]["project_path"]["description"] = (
 )
 JAVA_APPLICATION_INPUT_SCHEMA["properties"]["hotswap"]["description"] = (
     "For restart, default true: incrementally compile edits and prefer HotSwap; "
-    "if changes cannot be hot-swapped, restart the JVM with those compiled outputs. "
+    "unloaded classes stay in the compiled output for normal first loading when possible. "
+    "Changes requiring a new JVM restart it with those compiled outputs. "
     "False forces a JVM restart after compilation. Use false to reinitialize application "
     "state or reload framework/startup configuration. No pending code changes also "
     "restart the JVM without recompiling."
@@ -537,6 +538,7 @@ JAVA_FAST_TEST_INPUT_SCHEMA = _schema_for_actions(
     ("project_path", "tests", "source_files", "build_system", "java_home", "timeout", "test_run_id"),
 )
 JAVA_FAST_TEST_INPUT_SCHEMA["properties"].update({
+    "test_task": {"type": "string", "minLength": 1, "description": "Optional Gradle Test task name or path, such as :app:integrationTest. Omit for automatic selection; specify a returned candidate if multiple tasks match."},
     "package_prefix": {"type": "string", "description": "For discover: package prefix, including subpackages."},
     "class_name": {"type": "string", "description": "For discover: exact simple or fully qualified class name."},
     "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "For result: discovery page offset."},
@@ -578,11 +580,13 @@ JAVA_FAST_TEST_INPUT_SCHEMA["properties"]["test_run_id"]["description"] = (
 )
 _record_or_id = {"oneOf": [{"type": "string", "minLength": 1}, {
     "type": "object", "required": ["version", "outcomes"], "properties": {
-        "version": {"const": 1}, "outcomes": {"type": "object", "additionalProperties": {
+        "version": {"const": 1}, "durations_ms": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}}, "outcomes": {"type": "object", "additionalProperties": {
             "enum": ["passed", "failed", "skipped"]}}}}]}
 JAVA_FAST_TEST_INPUT_SCHEMA["properties"].update({
     "test_file": {"type": "string", "minLength": 1, "description": "Java test source path relative to project_path or absolute."},
     "line": {"type": "integer", "minimum": 1, "description": "One-based source line inside a test method."},
+    "changes": {"type": "string", "minLength": 1, "description": "For affected, working_tree (default, including untracked files) or base..head. Alternatively supply source_files."},
+    "native_reports": {"type": "array", "maxItems": 100, "items": {"type": "string", "minLength": 1}, "description": "For verification_report, optional project-relative JUnit XML files from a native build."},
     "baseline": _record_or_id, "current": _record_or_id,
     "groups": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": False,
         "required": ["project_path", "tests"], "properties": {
@@ -592,9 +596,9 @@ JAVA_FAST_TEST_INPUT_SCHEMA["allOf"] = [
     {"if": {"properties": {"action": {"const": "run"}}}, "then": {"required": ["project_path"],
         "oneOf": [{"required": ["tests"], "not": {"anyOf": [{"required": ["line"]}, {"required": ["test_file"]}]}},
                   {"required": ["test_file", "line"], "not": {"required": ["tests"]}}]}},
-    {"if": {"required": ["action"], "properties": {"action": {"enum": ["result", "cancel", "rerun_failed", "comparison_record"]}}},
+    {"if": {"required": ["action"], "properties": {"action": {"enum": ["result", "cancel", "rerun_failed", "comparison_record", "verification_report"]}}},
      "then": {"required": ["test_run_id"]}},
-    {"if": {"required": ["action"], "properties": {"action": {"const": "discover"}}}, "then": {"required": ["project_path"]}},
+    {"if": {"required": ["action"], "properties": {"action": {"enum": ["discover", "affected"]}}}, "then": {"required": ["project_path"]}},
     {"if": {"required": ["action"], "properties": {"action": {"const": "compare"}}}, "then": {"required": ["baseline", "current"]}},
     {"if": {"required": ["action"], "properties": {"action": {"const": "run_grouped"}}}, "then": {
         "required": ["project_path"], "oneOf": [{"required": ["groups"]}, {"required": ["tests"]}]}},
@@ -682,6 +686,8 @@ JAVA_APPLICATION_DESCRIPTION = (
     "Use java_fast_test to run tests without launching an application. "
     "Launch and restart wait up to timeout (at most 30 seconds), returning the "
     "result if finished or the original background task if still running. "
+    "A command that exits with code 0 without configured readiness returns completed "
+    "with its exit code, output tail and log_file, not a running or ready service. "
     "After editing a managed Maven/Gradle project, use restart: it detects changed "
     "sources, incrementally compiles them, and prefers "
     "HotSwap (hotswap=true by default). Incompatible changes use the same compiled "
@@ -702,6 +708,9 @@ JAVA_FAST_TEST_DESCRIPTION = (
     "changed sources. Supports JUnit 4/5 and TestNG. No application "
     "launch is required, and an existing application is left running. "
     "Provide project_path and either tests (Class or Class#method) or test_file and a one-based line. "
+    "Unique short Java test names are resolved within the selected module. Use fully qualified names for ambiguity. "
+    "Use affected to recommend tests without running them. Use verification_report with a run ID to check source freshness and native XML evidence. "
+    "Use timeout=30 when waiting on tests, or 0 when other work can proceed. Follow java_status(action='wait') with the original ID. "
     "First-time preparation and compilation can take minutes; "
     "subsequent calls reuse unchanged results. "
     "Waits up to timeout (maximum 30 seconds); unfinished work returns its "

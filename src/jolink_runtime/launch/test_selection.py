@@ -46,3 +46,51 @@ def selection_hints(module_roots, arguments):
     if eligible_modules == 1 and complete_modules and complete_modules[0] != arguments:
         hints["retry_arguments"] = complete_modules[0]
     return hints
+
+
+def short_selectors(tests):
+    return [s for s in tests if "." not in s.partition("#")[0]]
+
+
+def resolve_short_selectors(project, attempt):
+    """Resolve the requested class names against this build's test output."""
+    short = short_selectors(attempt.tests)
+    if not short:
+        return
+    root = project.compiler.test_output_directory
+    names = {s.partition("#")[0] + ".class" for s in short}
+    candidates = {name: set() for name in names}
+    compiler = project.compiler
+    if hasattr(compiler, "indexed_sources"):
+        filenames = {name.split("$", 1)[0].removesuffix(".class") + ".java" for name in names}
+        for source, (relative, _) in compiler.indexed_sources(filenames):
+            if not any(Path(source).is_relative_to(r) for r in compiler.test_source_roots):
+                continue
+            relative = relative.split("/src/", 1)[-1].removeprefix("test-src/")
+            package = Path(relative).parent
+            for name in names:
+                if (package / name).stem.partition("$")[0] == Path(source).stem and (root / package / name).is_file():
+                    candidates[name].add(".".join((package / name).with_suffix("").parts))
+    # Native backends and generated sources may have no JDT source mapping.
+    for directory, _, files in (() if all(candidates.values()) else os.walk(root)):
+        for name in names.intersection(files):
+            path = (Path(directory) / name).relative_to(root)
+            candidates[name].add(".".join(path.with_suffix("").parts))
+    matches = {}
+    for selector in short:
+        owner, sep, method = selector.partition("#")
+        matches[selector] = [
+            {"project_path": str(project.module_root), "selector": qualified + sep + method}
+            for qualified in sorted(candidates[owner + ".class"])
+        ]
+    ambiguous = [s for s in short if len(matches[s]) > 1]
+    missing = [s for s in short if not matches[s]]
+    if ambiguous or missing:
+        from .fast_test_manager import FastTestManagerError
+        raise FastTestManagerError(
+            "TEST_SELECTOR_AMBIGUOUS" if ambiguous else "TEST_SELECTOR_NOT_FOUND",
+            "Choose a qualified test class from selector_matches or check the test module.",
+            context={"selector_matches": matches, "missing_selectors": missing})
+    resolved = {key: values[0]["selector"] for key, values in matches.items()}
+    attempt.tests = tuple(dict.fromkeys(resolved.get(s, s) for s in attempt.tests))
+    attempt.preparation["resolved_selectors"] = resolved

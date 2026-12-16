@@ -7,9 +7,11 @@ import hashlib
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from .module_configuration import main_module_fields, descriptor_inputs
 from typing import Any, Sequence
 
 from .build_world_identity import build_world_fingerprint
+from .configuration_inputs import module_preparation_fields
 from .compiler_profile import classify_compiler_arguments, skipped_compiler_checks
 from .jdt_compile_session import SUPPORTED_JAVA_LEVELS, JdtBuildWorldPlan, resource_tree_fingerprint, select_target_system_home
 
@@ -54,6 +56,9 @@ class GradleRuntimeBuildWorld:
     runtime_classpath: tuple[Path, ...]
     jdt_plan: JdtBuildWorldPlan
     configuration_inputs: tuple[Path, ...]
+    module_launch: bool | None = None
+    runtime_module_name: str | None = None
+    runtime_module_path: tuple[Path, ...] = ()
 
 
 def _require(condition: bool, code: str, message: str) -> None:
@@ -379,6 +384,10 @@ def create_gradle_runtime_build_world(
             target_java_home=select_target_system_home((target_java_home,), source_level),
             source_encoding=encoding,
             source_level=source_level,
+            generated_source_directory=Path(compile_task["generatedSourceOutputDirectory"])
+                if compile_task.get("generatedSourceOutputDirectory") else None,
+            processor_source_roots=tuple(Path(p) for p in compile_task["sourcePath"])
+                if compile_task.get("sourcePath") is not None else None,
             target_level=source_level,
             fingerprint=fingerprint,
             configuration_inputs=configuration,
@@ -402,6 +411,7 @@ def _module_runtime_world(model, project_root, inputs, environment_names):
 
     project_root = project_root.expanduser().resolve(strict=False)
     modules, target, classpath = module_world(model)
+    inputs = (*inputs, *descriptor_inputs(modules))
     configuration = tuple(
         dict.fromkeys(
             (*inputs, *(Path(p) for p in model.get("configurationFiles", ())),
@@ -412,6 +422,7 @@ def _module_runtime_world(model, project_root, inputs, environment_names):
     output = Path(target["output_directory"])
     resources = tuple(Path(p) for p in target["resource_roots"])
     plan = JdtBuildWorldPlan(
+        **main_module_fields(target),
         project_root=project_root,
         module_root=Path(target["module_root"]),
         source_roots=tuple(Path(p) for m in modules for p in m["source_roots"]),
@@ -419,13 +430,17 @@ def _module_runtime_world(model, project_root, inputs, environment_names):
         processor_entries=tuple(Path(p) for p in target["processor_entries"]),
         processor_names=tuple(target.get("processor_names", ())),
         processor_options=target.get("processor_options", {}),
-        preparation_inputs=tuple(dict.fromkeys(Path(p) for m in modules for p in m.get("preparation_inputs", ()))),
+        **module_preparation_fields(modules),
         lombok_entries=tuple(
             dict.fromkeys(Path(p) for m in modules for p in m["lombok_entries"])
         ),
         target_java_home=home,
         source_encoding=target["source_encoding"],
         source_level=target["source_level"],
+        generated_source_directory=Path(target["generated_source_directory"])
+            if target.get("generated_source_directory") else None,
+        processor_source_roots=tuple(Path(p) for p in target["processor_source_roots"])
+            if target.get("processor_source_roots") is not None else None,
         target_level=target["source_level"],
         fingerprint="",  # Finalized by the shared launch configuration capture.
         configuration_inputs=configuration,
@@ -444,6 +459,9 @@ def _module_runtime_world(model, project_root, inputs, environment_names):
         resource_source_roots=resources,
         formal_resource_roots=(),
         runtime_classpath=classpath,
+        module_launch=bool(model["runtimeLaunch"].get("moduleName")) if "runtimeLaunch" in model else None,
+        runtime_module_name=model.get("runtimeLaunch", {}).get("moduleName"),
+        runtime_module_path=tuple(Path(p) for p in target.get("runtime_module_path", ())),
         jdt_plan=plan,
         configuration_inputs=configuration,
     )

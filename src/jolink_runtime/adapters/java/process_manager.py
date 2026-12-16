@@ -21,6 +21,7 @@ import psutil
 
 from ...launch.process_tree import ProcessTreeHandle, ProcessTreeTerminator
 from ...launch.startup_timing import StartupTimings
+from ...launch.application_completion import ApplicationCompleted
 from .log_manager import read_log_tail_snapshot
 
 
@@ -243,6 +244,7 @@ class ProcessManager:
         self._spawn_lock = threading.Lock()
         self._accept_new_targets = True
         self._terminator = terminator or ProcessTreeTerminator()
+        self.completed: dict | None = None
 
     def _publish(self, process: ProcessInfo) -> ProcessInfo:
         """Publish a new target with a manager-local monotonic generation."""
@@ -250,6 +252,7 @@ class ProcessManager:
             self._generation += 1
             process.generation = self._generation
             self._process = process
+            self.completed = None
         return process
 
     def prevent_new_targets(self) -> None:
@@ -399,6 +402,9 @@ class ProcessManager:
                     cmd.extend(app_args)
 
             popen_kwargs = {
+                # The MCP server's stdin carries protocol frames. Give a
+                # managed application its own stream, held open until stop.
+                "stdin": subprocess.PIPE,
                 "stdout": log_fp or subprocess.DEVNULL,
                 "stderr": subprocess.STDOUT,
             }
@@ -485,6 +491,7 @@ class ProcessManager:
                         process.pid,
                     )
             elif proc is not None:
+                self._close_stdin(proc)
                 try:
                     proc.kill()
                 except Exception:
@@ -533,6 +540,7 @@ class ProcessManager:
                         proc.pid,
                         settlement.get("remaining_pids", []),
                     )
+                self._complete_exited_command(process, log_file, settlement)
                 raise ProcessStartupError(
                     f"Process exited with code {proc.returncode} before JDWP "
                     "became ready.",
@@ -585,6 +593,7 @@ class ProcessManager:
                             proc.pid,
                             settlement.get("remaining_pids", []),
                         )
+                    self._complete_exited_command(process, log_file, settlement)
                     raise ProcessStartupError(
                         f"Process exited with code {proc.returncode} shortly "
                         "after JDWP became ready.",
@@ -632,6 +641,12 @@ class ProcessManager:
             start_http_readiness(process)
         return process
 
+    def _complete_exited_command(self, process, log_file, settlement):
+        if process.exit_code == 0 and not process.ready_port and settlement.get("status") != "stop_failed":
+            completion = ApplicationCompleted(process, log_file)
+            self.completed = completion.data
+            raise completion
+
     def observe_readiness(
         self,
         process: ProcessInfo,
@@ -642,6 +657,9 @@ class ProcessManager:
         alive = process.is_alive()
         if not alive:
             prior_state = process.readiness_snapshot()["startup_state"]
+            if process.exit_code == 0 and (not process.ready_port or prior_state == "ready"):
+                return {**process.readiness_snapshot(), "status": "completed",
+                        "startup_state": "completed", "process_state": "exited", "exit_code": 0}
             failure_type = (
                 "process_exited_after_ready"
                 if prior_state == "ready"
@@ -884,7 +902,15 @@ class ProcessManager:
 
     @staticmethod
     def _cleanup_retained_files(process: ProcessInfo) -> None:
+        if process.owned:
+            ProcessManager._close_stdin(process.proc)
         ProcessManager._cleanup_paths(process.retained_files)
+
+    @staticmethod
+    def _close_stdin(proc) -> None:
+        stream = getattr(proc, "stdin", None)
+        if stream is not None:
+            stream.close()
 
     @staticmethod
     def _cleanup_paths(paths: tuple[Path, ...]) -> None:

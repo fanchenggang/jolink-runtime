@@ -23,6 +23,7 @@ from typing import Any, Sequence
 from .contracts import BuildOperationSpec
 from .process_supervisor import AttemptToken, ProcessSupervisor
 from .test_output import TestOutputLog
+from .java_command import argument_file_command, supports_argument_file, windows_command_too_long
 
 
 class FastTestError(RuntimeError):
@@ -162,7 +163,10 @@ def complete_test_runtime_classpath(
     different JUnit version.
     """
 
-    normalized = tuple(path.expanduser().resolve(strict=True) for path in classpath)
+    # Native Java classpaths may contain absent outputs (e.g. a Gradle language
+    # source set with no sources). Preserve them; missing required classes are
+    # diagnosed by the framework/JVM, not as a Python FileNotFoundError.
+    normalized = tuple(path.expanduser().resolve(strict=False) for path in classpath)
     if all(
         any(_contains_class(entry, name) for entry in normalized)
         for name in _JUNIT_PLATFORM_LAUNCHER_CLASSES
@@ -214,13 +218,21 @@ def detect_test_framework(classpath: Sequence[Path]) -> str:
         any(_contains_class(entry, name) for entry in classpath)
         for name in _TESTNG_CLASSES
     )
-    available = sum((has_junit5, has_junit4, has_testng))
+    # JUnit 4 also bundles junit.framework. Its compatibility runner already
+    # executes those classes; only add a separate backend for a real 3.x runtime.
+    has_junit3 = not has_junit4 and all(
+        any(_contains_class(entry, name) for entry in classpath)
+        for name in ("junit/framework/TestSuite.class", "junit/framework/TestResult.class")
+    )
+    available = sum((has_junit5, has_junit4, has_junit3, has_testng))
     if available > 1:
         return "auto"
     if has_junit5:
         return "junit5"
     if has_junit4:
         return "junit4"
+    if has_junit3:
+        return "junit3"
     if has_testng:
         return "testng"
     raise FastTestError(
@@ -294,6 +306,7 @@ class FastTestResult:
     rerun_incomplete: bool = False
     discovered_tests: tuple[dict[str, str], ...] = ()
     outcomes: tuple[tuple[str, str], ...] = ()
+    test_durations: tuple[tuple[str, float], ...] = ()
     test_jvms: tuple[str, ...] = ()
 
 
@@ -314,6 +327,7 @@ class FastTestRunner:
         framework: str | None = None,
         environment: dict[str, str | None] | None = None,
         jvm_arguments: Sequence[str] = (),
+        module_path: Sequence[Path] = (),
         run_order: str = "",
         framework_options: dict[str, str] | None = None,
         output_log: TestOutputLog | None = None,
@@ -346,7 +360,7 @@ class FastTestRunner:
         except OSError as error:
             raise FastTestError("TEST_WORKING_DIRECTORY_UNAVAILABLE", "Cannot create the configured test working directory.",
                                 context={"working_directory": str(working_directory)}) from error
-        if len(jvm_arguments) > 64 or any(
+        if any(
             not value
             or "\n" in value
             or "\r" in value
@@ -357,14 +371,16 @@ class FastTestRunner:
                 "TEST_JVM_ARGUMENTS_INVALID",
                 "The modeled Test Runner JVM arguments are invalid.",
             )
-        normalized = complete_test_runtime_classpath(classpath)
+        normalized = complete_test_runtime_classpath((*classpath, *module_path))
         detected_framework = detect_test_framework(normalized)
         if framework is None and any((framework_options or {}).get(key)
                                      for key in ("include_engines", "exclude_engines", "configuration_parameters")):
             framework = "junit5"
         if framework is None:
             framework = detected_framework
-        elif framework not in {"junit4", "junit5", "testng"}:
+        elif framework == "junit4" and detected_framework == "junit3":
+            framework = "junit3"  # Gradle's useJUnit selects its legacy JUnit family.
+        elif framework not in {"junit3", "junit4", "junit5", "testng"}:
             raise FastTestError(
                 "TEST_FRAMEWORK_UNAVAILABLE",
                 "The build authority selected an unsupported test framework.",
@@ -374,6 +390,7 @@ class FastTestRunner:
                 "TEST_FRAMEWORK_UNAVAILABLE",
                 "The selected test framework is unavailable on the runtime classpath.",
             )
+        normalized = tuple(path for path in normalized if path not in module_path) or (assets.runner_jar,)
         attempt_directory.mkdir(parents=True, exist_ok=False, mode=0o700)
         from .java_properties import write_properties
         options_file = write_properties(attempt_directory / "framework.private.properties", framework_options or {})
@@ -494,6 +511,10 @@ class FastTestRunner:
             "--classpath-file",
             str(classpath_file),
         )
+        if os.name == "nt" and windows_command_too_long(command) and (
+            module_path or supports_argument_file(java_executable)
+        ):
+            command = argument_file_command(command, attempt_directory / "test-arguments.private.txt")
         started = time.monotonic()
         operation = self._supervisor.run(
             BuildOperationSpec(
@@ -586,10 +607,14 @@ class FastTestRunner:
             dict(value) for value in failures[:8] if isinstance(value, dict)
         )
         outcome_file = attempt_directory / "outcomes.jsonl"
-        outcomes = ()
+        outcomes, timings = [], []
         if outcome_file.exists():
             with outcome_file.open(encoding="utf-8") as stream:
-                outcomes = tuple(tuple(json.loads(line)) for line in stream)
+                for line in stream:
+                    key, status, *duration = json.loads(line)
+                    outcomes.append((key, status))
+                    if duration and duration[0] is not None:
+                        timings.append((key, round(duration[0], 2)))
         return FastTestResult(
             test_run_id=test_run_id,
             framework=str(terminal.get("framework", framework)),
@@ -606,7 +631,7 @@ class FastTestRunner:
             failures=visible_failures,
             failures_truncated=failed_count > len(visible_failures),
             log_path=log,
-            outcomes=outcomes,
+            outcomes=tuple(outcomes), test_durations=tuple(timings),
             test_jvms=(str(java_executable),),
             failed_selectors=tuple(terminal.get("failed_selectors", ())),
             rerun_expanded_selectors=tuple(terminal.get("rerun_expanded_selectors", ())),

@@ -1,8 +1,12 @@
 """Release-only license/source checks; no checks enter the runtime build loop."""
+import base64
 import hashlib
+import io
 import importlib.util
 import json
 import tarfile
+import tomllib
+import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 
@@ -40,10 +44,24 @@ def test_runtime_source_index_covers_exact_product_assets():
         for notice in component["notices"]:
             assert (ROOT / notice).is_file()
     assert index["jdk"]["version"] == jdk["version"]
+    assert index["jdk"]["image_type"] == jdk["image_type"]
     assert {p["platform"]: p["binary_sha256"] for p in index["jdk"]["platforms"]} == {
         platform: item["sha256"] for platform, item in jdk["distributions"].items()}
     assert index["jdk"]["source_archive"] in sources
     assert index["jdk"]["build_source_archive"] in sources
+
+
+def test_offline_kit_does_not_mislabel_overridden_old_jdk_as_managed_jre(tmp_path, monkeypatch):
+    home = tmp_path / ".cache/jolink-runtime/runtimes/old-jdk/platform/jdk"
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("JOLINK_WORKER_JAVA_HOME", str(home))
+    candidate = SimpleNamespace(select_worker_java=lambda: SimpleNamespace(home=home, major=21))
+    monkeypatch.setattr(prepare.JdtCandidate, "load_product", lambda: candidate)
+    output = tmp_path / "bundle.tar.gz"
+    monkeypatch.setattr("sys.argv", ["prepare_jdt_worker.py", "--offline-bundle", str(output)])
+    with pytest.raises(SystemExit, match="Unset JOLINK_WORKER_JAVA_HOME"):
+        prepare.main()
+    assert not output.exists()
 
 
 def test_nested_licenses_and_original_attribution_are_present():
@@ -55,6 +73,22 @@ def test_nested_licenses_and_original_attribution_are_present():
     pywin32 = next(p for p in packages if p["name"] == "pywin32")
     adodb = next(p for p in pywin32["notices"] if p.endswith("adodbapi/license.txt"))
     assert "GNU LESSER GENERAL PUBLIC LICENSE" in (ROOT / adodb).read_text()
+
+
+def test_worker_patch_ships_its_exact_corresponding_source_and_license():
+    root = ROOT / "java/jdt-worker/patches"
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    candidate = json.loads((ROOT / "src/jolink_runtime/launch/jdt-product-candidate.json").read_text())
+    assert project["project"]["license"] == candidate["worker_artifact"]["license_identity"]
+    worker = base64.b64decode((ROOT / "src/jolink_runtime/launch/jdt-product-worker.jar.b64").read_bytes())
+    state = "org/eclipse/jdt/internal/core/builder/State"
+    with zipfile.ZipFile(io.BytesIO(worker)) as jar:
+        assert jar.read("META-INF/jolink/patches/" + state + ".class").startswith(b"\xca\xfe\xba\xbe")
+        for relative in (state + ".java", "README.md", "LICENSE-EPL-2.0.txt"):
+            assert jar.read("META-INF/jolink/patches/" + relative) == (root / relative).read_bytes()
+        assert jar.read("META-INF/jolink/patches/LICENSE-EPL-2.0.txt") == (ROOT / "licenses/common/EPL-2.0.txt").read_bytes()
+        # The replacement is an inert resource, not a competing Worker class.
+        assert state + ".class" not in jar.namelist()
 
 
 @pytest.mark.parametrize("path_type", [PurePosixPath, PureWindowsPath])
@@ -77,6 +111,15 @@ def test_offline_runtime_and_source_kits_keep_legal_files(tmp_path):
     for path in [candidate / "worker.jar", runtime / "legal/upstream/LICENSE"]:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"original")
+    worker = candidate / "plugins/net.jolink.runtime.jdt.worker_0.1.0.jar"
+    worker.parent.mkdir()
+    patched_sources = {"org/eclipse/jdt/internal/core/builder/State.java": b"modified EPL source",
+                       "README.md": b"source provenance and modifications",
+                       "LICENSE-EPL-2.0.txt": b"EPL terms"}
+    with zipfile.ZipFile(worker, "w") as jar:
+        for name, payload in patched_sources.items():
+            jar.writestr("META-INF/jolink/patches/" + name, payload)
+        jar.writestr("META-INF/jolink/patches/org/eclipse/jdt/internal/core/builder/State.class", b"bytecode")
     legal = tmp_path / "legal-input"
     (legal / "licenses").mkdir(parents=True)
     (legal / "LICENSE").write_text("joLink MIT")
@@ -102,6 +145,9 @@ def test_offline_runtime_and_source_kits_keep_legal_files(tmp_path):
         assert "sources/source.tar.gz" not in archive.getnames()
     with tarfile.open(companion) as archive:
         assert archive.extractfile("sources/source.tar.gz").read() == source.read_bytes()
+        for name, payload in patched_sources.items():
+            assert archive.extractfile("sources/jolink-jdt-patches/" + name).read() == payload
+        assert not any(name.endswith("State.class") for name in archive.getnames())
 
 
 @pytest.mark.parametrize("cached", [None, b"damaged cache"])

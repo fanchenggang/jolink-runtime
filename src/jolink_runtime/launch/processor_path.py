@@ -6,9 +6,12 @@ from .compiler_profile import classify_compiler_arguments
 from .maven import MavenBuildSystemAdapter
 
 
-def processor_path(processing: dict) -> tuple[Path, ...]:
+def processor_path(processing: dict, *, local_outputs=()) -> tuple[Path, ...]:
+    # Only outstanding reactor outputs may be absent. Prepared processor JARs
+    # are already materialized and behave like other resolved dependencies.
+    local = {Path(value).resolve(strict=False) for value in local_outputs}
     return tuple(
-        Path(str(value)).resolve(strict=True)
+        Path(str(value)).resolve(strict=Path(str(value)).resolve(strict=False) not in local)
         for value in processing.get(
             "processorPath", processing.get("processorProviderArtifactPaths", ())
         )
@@ -18,9 +21,12 @@ def processor_path(processing: dict) -> tuple[Path, ...]:
 def jdt_processor_paths(
     processing: dict,
     paths: tuple[Path, ...],
+    *,
+    local_outputs=(),
 ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    local = {Path(value).resolve(strict=False) for value in local_outputs}
     lombok = tuple(
-        path for path in paths if MavenBuildSystemAdapter._jdt_dependency_facts(path)[2]
+        path for path in paths if path not in local and MavenBuildSystemAdapter._jdt_dependency_facts(path)[2]
     )
     # Explicit paths are loading paths: keep helper JARs even without a
     # Processor service, exactly as Eclipse Factory Path does.

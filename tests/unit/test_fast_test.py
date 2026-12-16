@@ -36,9 +36,10 @@ from jolink_runtime.launch.process_supervisor import (
     OperationResult,
 )
 from jolink_runtime.launch.process_tree import TerminationReport
-from jolink_runtime.launch.maven_probe import MavenProbeError, ProductMavenProbe
+from jolink_runtime.launch.maven_probe import MavenProbeError, PreparedMavenProbe, ProductMavenProbe
 from jolink_runtime.launch.maven_compile_scope import compiler_parameters, compiler_scope
 from jolink_runtime.launch.gradle_probe import (
+    GradleArguments,
     ProductGradleProbe,
     gradle_configuration_environment_names,
     gradle_configuration_inputs,
@@ -65,11 +66,37 @@ def test_fast_test_assets_are_locked_java8_bytecode() -> None:
     assert assets.runner_main_class.endswith(".TestRunner")
 
 
-def test_probe_packages_its_development_preparation_mapping():
-    resource = "META-INF/jolink/preparation-mapping.xml"
+@pytest.mark.parametrize("name", ["preparation-mapping.xml", "development-mapping.xml"])
+def test_probe_packages_its_development_preparation_mapping(name):
+    resource = "META-INF/jolink/" + name
     source = Path(__file__).resolve().parents[2] / "java/maven-probe/src/main/resources" / resource
     with zipfile.ZipFile(io.BytesIO(ProductMavenProbe.load().jar)) as archive:
         assert archive.read(resource).replace(b"\r\n", b"\n") == source.read_bytes().replace(b"\r\n", b"\n")
+
+
+def test_development_mapping_only_skips_named_cleanup_goals():
+    with zipfile.ZipFile(io.BytesIO(ProductMavenProbe.load().jar)) as archive:
+        mapping = ET.fromstring(archive.read("META-INF/jolink/development-mapping.xml"))
+    skipped = set()
+    for entry in mapping.findall("./pluginExecutions/pluginExecution"):
+        if entry.find("action/ignore") is None:
+            continue
+        selector = entry.find("pluginExecutionFilter")
+        group, artifact = selector.findtext("groupId"), selector.findtext("artifactId")
+        assert group and artifact and selector.findall("goals/goal")
+        skipped.update((group, artifact, goal.text) for goal in selector.findall("goals/goal"))
+
+    for group in ("com.github.hazendaz.maven", "com.github.dantwining.whitespace-maven-plugin"):
+        for goal in ("trim", "verify"):
+            assert (group, "whitespace-maven-plugin", goal) in skipped
+    for group in ("com.coveo", "com.spotify.fmt"):
+        assert (group, "fmt-maven-plugin", "format") in skipped
+    assert ("io.spring.javaformat", "spring-javaformat-maven-plugin", "apply") in skipped
+    assert ("net.revelc.code", "impsort-maven-plugin", "sort") in skipped
+    # The same plugin also produces resources. Never opt those goals out.
+    assert ("org.codehaus.mojo", "license-maven-plugin", "update-file-header") in skipped
+    for goal in ("add-third-party", "aggregate-add-third-party", "download-licenses"):
+        assert ("org.codehaus.mojo", "license-maven-plugin", goal) not in skipped
 
 
 def test_product_probe_creates_private_mirror_safe_settings(
@@ -148,7 +175,7 @@ def test_product_gradle_probe_assets_are_content_checked(
 
     runtime = probe.prepare(tmp_path / "runtime-attempt", scope="runtime")
     command = probe.command(
-        wrapper=tmp_path / "gradlew", prepared=runtime, offline=True
+        wrapper=tmp_path / "gradlew", prepared=runtime, arguments=GradleArguments(offline=True)
     )
     assert "-Djolink.gradle.scope=runtime" in command
     assert "--offline" in command
@@ -212,6 +239,12 @@ def test_framework_detection_uses_project_runtime_classes(
     (junit4 / "org/junit/runner").mkdir(parents=True)
     (junit4 / "org/junit/runner/JUnitCore.class").write_bytes(b"class")
     assert detect_test_framework((junit4,)) == "junit4"
+    legacy = tmp_path / "junit3"
+    (legacy / "junit/framework").mkdir(parents=True)
+    for cls in ("TestSuite", "TestResult"):
+        (legacy / "junit/framework" / (cls + ".class")).touch()
+    assert detect_test_framework((legacy,)) == "junit3"
+    assert detect_test_framework((legacy, junit4)) == "junit4"
 
     junit5 = tmp_path / "junit5"
     for relative in (
@@ -357,6 +390,36 @@ def test_fast_test_manager_starts_idle_and_closes() -> None:
     assert manager.close() is True
 
 
+def test_runtime_classpath_preserves_optional_missing_entries_and_order(tmp_path):
+    missing_output = tmp_path / "classes/unused-language"
+    missing_jar = tmp_path / "optional.jar"
+    junit = tmp_path / "junit"
+    for relative in ("org/junit/Test.class", "org/junit/runner/JUnitCore.class"):
+        file = junit / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"class")
+    paths = complete_test_runtime_classpath((missing_output, junit, missing_jar))
+    assert paths == (missing_output.resolve(), junit.resolve(), missing_jar.resolve())
+    assert detect_test_framework(paths) == "junit4"
+    assert not missing_output.exists() and not missing_jar.exists()
+
+
+def test_missing_runtime_framework_still_has_a_meaningful_failure(tmp_path):
+    paths = complete_test_runtime_classpath((tmp_path / "missing-junit.jar",))
+    with pytest.raises(FastTestError) as error:
+        detect_test_framework(paths)
+    assert error.value.error_code == "TEST_FRAMEWORK_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("invalid", ["", "bad\nvalue", "bad\rvalue", "bad\x00value"])
+def test_runner_still_rejects_invalid_arguments(tmp_path, invalid):
+    with pytest.raises(FastTestError) as error:
+        FastTestRunner().run(java_executable=Path("java"), classpath=(), selectors=("example.Test",),
+                             working_directory=tmp_path, attempt_directory=tmp_path / "attempt",
+                             timeout_seconds=5, owner=AttemptToken("invalid_arg", 1), jvm_arguments=(invalid,))
+    assert error.value.error_code == "TEST_JVM_ARGUMENTS_INVALID"
+
+
 def test_runner_reports_an_unusable_working_directory_without_starting_java(tmp_path):
     directory = tmp_path / "not-a-directory"
     directory.write_text("existing file")
@@ -476,7 +539,7 @@ def test_fast_test_accepts_shared_test_compile_source_target_encoding() -> None:
 
 def test_fast_test_schema_exposes_independent_test_intent() -> None:
     actions = JAVA_FAST_TEST_INPUT_SCHEMA["properties"]["action"]["enum"]
-    assert actions == ["run", "cancel", "result", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record"]
+    assert actions == ["run", "cancel", "result", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record", "affected", "verification_report"]
     assert "test" not in JAVA_APPLICATION_INPUT_SCHEMA["properties"]["action"]["enum"]
     assert "tests" not in JAVA_APPLICATION_INPUT_SCHEMA["properties"]
     assert "tests" in JAVA_FAST_TEST_INPUT_SCHEMA["properties"]
@@ -587,7 +650,7 @@ def test_runner_exit_distinguishes_cancellation_from_failure(tmp_path, monkeypat
     attempt = FastTestAttempt(
         test_run_id="test-cancel-result", generation=1,
         owner=AttemptToken("test-cancel-result", 1), project_path=tmp_path,
-        source_files=(), tests=("ExampleTest",), timeout_seconds=30,
+        source_files=(), tests=("example.ExampleTest",), timeout_seconds=30,
     )
     compiler = SimpleNamespace(
         ready=True, working_compile_state="valid", source_roots=(), test_source_roots=(),
@@ -831,7 +894,8 @@ def test_probe_settings_are_deleted_when_maven_bootstrap_fails(
         manager._run_maven_probe_bootstrap(
             attempt=attempt,
             probe=SimpleNamespace(load_snapshot=lambda *_args, **_kwargs: {}),
-            prepared_probe=SimpleNamespace(
+            prepared_probe=PreparedMavenProbe(
+                version="1", implementation_id="fixture", repository_id="local",
                 settings_file=settings,
                 output_directory=output,
                 goal="io.jolink:probe:1:export",
@@ -854,9 +918,11 @@ def test_probe_settings_are_deleted_when_maven_bootstrap_fails(
     manager.close()
 
 
+@pytest.mark.parametrize("selection_pass", [False, True])
 def test_maven_bootstrap_timeout_is_structured_and_uses_long_budget(
     tmp_path: Path,
     monkeypatch,
+    selection_pass,
 ) -> None:
     settings = tmp_path / "maven-probe-settings.xml"
     settings.write_text("<settings/>\n", encoding="utf-8")
@@ -874,17 +940,25 @@ def test_maven_bootstrap_timeout_is_structured_and_uses_long_budget(
         require_not_cancelled=lambda: None,
     )
     manager = FastTestManager()
-    now = time.monotonic()
-    observed_timeout = None
+    now = 1000.0
+    clock = [now]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    observed_timeouts = []
 
     def timed_out(spec, **_kwargs):
-        nonlocal observed_timeout
-        observed_timeout = spec.timeout_seconds
+        observed_timeouts.append(spec.timeout_seconds)
+        selecting = selection_pass and len(observed_timeouts) == 1
+        if selecting:
+            (output / "test-runtime.selection").write_text(json.dumps([{
+                "id": "maven-surefire-plugin:default-test", "kind": "surefire", "configurationPrivate": "<configuration/>"}]))
+            clock[0] += 40
+        elif selection_pass:
+            assert "-Djolink.probe.testPlugins=surefire" in spec.argv
         return OperationResult(
             operation_name="maven_fast_test_bootstrap",
-            return_code=1,
+            return_code=0 if selecting else 1,
             cancelled=False,
-            timed_out=True,
+            timed_out=not selecting,
             started_at=now,
             finished_at=now,
             output_capture=log,
@@ -901,7 +975,8 @@ def test_maven_bootstrap_timeout_is_structured_and_uses_long_budget(
         manager._run_maven_probe_bootstrap(
             attempt=attempt,
             probe=SimpleNamespace(load_snapshot=lambda *_args, **_kwargs: {}),
-            prepared_probe=SimpleNamespace(
+            prepared_probe=PreparedMavenProbe(
+                version="1", implementation_id="fixture", repository_id="local",
                 settings_file=settings,
                 output_directory=output,
                 goal="io.jolink:probe:1:export",
@@ -920,7 +995,7 @@ def test_maven_bootstrap_timeout_is_structured_and_uses_long_budget(
             log=log,
         )
 
-    assert observed_timeout == 900.0
+    assert observed_timeouts == ([900.0, 860.0] if selection_pass else [900.0])
     assert captured.value.error_code == "FAST_TEST_BOOTSTRAP_TIMEOUT"
     assert captured.value.context == {
         "stage": "maven_test_probe",
@@ -1122,7 +1197,27 @@ def test_standard_test_debug_and_diagnostics_follow_development_policy(field, va
             [field, "testCompile." + field, "testCompile.failOnWarning", "testCompile.customCompilerSetting"],
             compiler_model={"source_level": 8, "target_level": 8},
         )
-        assert remaining == ["testCompile.failOnWarning", "testCompile.customCompilerSetting"]
+        assert remaining == ["testCompile.customCompilerSetting"]
+    finally:
+        manager.close()
+
+
+def test_generated_source_directory_options_are_modeled_without_hiding_unknowns():
+    project = ET.fromstring('''<project><build><plugins><plugin>
+<artifactId>maven-compiler-plugin</artifactId><configuration>
+<encoding>UTF-8</encoding>
+<generatedSourcesDirectory>/project/generated-main</generatedSourcesDirectory>
+<generatedTestSourcesDirectory>/project/generated-test</generatedTestSourcesDirectory>
+<unknownSetting>true</unknownSetting></configuration></plugin></plugins></build></project>''')
+    manager = FastTestManager()
+    try:
+        remaining = manager._unshared_test_compiler_configuration(
+            project,
+            ["testCompile.generatedSourcesDirectory", "testCompile.generatedTestSourcesDirectory",
+             "testCompile.unknownSetting"],
+            compiler_model={"source_level": 8, "target_level": 8},
+        )
+        assert remaining == ["testCompile.unknownSetting"]
     finally:
         manager.close()
 

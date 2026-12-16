@@ -33,6 +33,40 @@ def _configure_stderr_logging() -> None:
     )
 
 
+class _RequestStream:
+    """Reject unsupported discovery before SDK validation expands the entire request union."""
+
+    def __init__(self, incoming, outgoing):
+        self.incoming, self.outgoing = incoming, outgoing
+
+    async def __aenter__(self):
+        await self.incoming.__aenter__()
+        return self
+
+    async def __aexit__(self, *args):
+        return await self.incoming.__aexit__(*args)
+
+    async def __aiter__(self):
+        from mcp import types
+        from mcp.shared.message import SessionMessage
+        from .process_observer import trace_stage
+
+        async for item in self.incoming:
+            message = item.message.root if isinstance(item, SessionMessage) else None
+            if getattr(message, "method", None) == "server/discover":
+                if isinstance(message, types.JSONRPCRequest):
+                    error = types.JSONRPCError(
+                        jsonrpc="2.0", id=message.id,
+                        error=types.ErrorData(code=-32601, message="Method not found: server/discover"),
+                    )
+                    await self.outgoing.send(SessionMessage(types.JSONRPCMessage(error)))
+                continue
+            if getattr(message, "method", None) == "notifications/initialized":
+                trace_stage("idle")
+            yield item
+        trace_stage("client_eof")
+
+
 async def run_stdio() -> None:
     import mcp.server.stdio
     from mcp.server.lowlevel import NotificationOptions
@@ -45,7 +79,7 @@ async def run_stdio() -> None:
         write_stream,
     ):
         await server.run(
-            read_stream,
+            _RequestStream(read_stream, write_stream),
             write_stream,
             server.create_initialization_options(
                 notification_options=NotificationOptions(),

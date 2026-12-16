@@ -33,22 +33,29 @@ from .idea_importer import (
     IdeaLaunchImportError,
     IdeaLaunchImporter,
 )
+from .gradle_diagnostics import gradle_next_step, run_gradle_probe
 from .gradle_probe import (
     GradleProbeError,
+    gradle_arguments,
     ProductGradleProbe,
     gradle_configuration_environment_names,
     gradle_configuration_inputs,
     wrapper_version,
     gradle_build_root,
+    gradle_wrapper,
 )
 from .gradle_runtime_build_world import (
     GradleRuntimeBuildWorldError,
     create_gradle_runtime_build_world,
 )
 from .gradle_module_world import GradleModuleError
+from .gradle_backend import remember_choice
 from .jdt_compile_session import JdtBuildWorldPlan
 from .compiler_profile import skipped_compiler_checks, compiler_check_warnings
-from .maven_probe import ProductMavenProbe
+from .module_configuration import main_module_fields, descriptor_inputs
+from .maven_probe import MavenProbeError, ProductMavenProbe
+from .probe_configuration import ProbeConfiguration, ProbeConfigurationChanged
+from .configuration_inputs import module_preparation_fields
 from .maven_module_world import load_module_worlds, skipped_preparation_steps, preparation_warnings
 from .maven_reactor import maven_build_root
 from .project_launch_cache import (
@@ -74,6 +81,9 @@ from .toolchain import (
 )
 from .test_build_world import build_input_manifest
 from .build_environment import MissingBuildJdk, apply_build_preferences, maven_local_repository
+from .maven_native_session import attach_maven_native
+from .maven_reactor_plugins import run_reactor_probe
+from .lombok_capabilities import native_compiler_warnings
 
 
 @dataclass(frozen=True)
@@ -121,6 +131,7 @@ class PreparedProjectLaunch:
     probe_cache_reused: bool = False
     launch_intent: LaunchIntent | None = None
     build_preferences_identity: dict[str, Any] | None = None
+    gradle_model: dict | None = field(default=None, repr=False, compare=False)
 
 
 class ProjectLaunchPipeline:
@@ -146,6 +157,15 @@ class ProjectLaunchPipeline:
         self._maven_tools = maven_tools or MavenToolResolver()
         self._commands = command_materializer or JavaCommandMaterializer()
         self._launch_cache = launch_cache or ProjectLaunchCache()
+        self._restart_preparation = None
+
+    def forward_restart(self, request, prepared):
+        # A model refresh can require a new compiler. Pass that Probe to the
+        # replacement attempt once; it is not yet a verified disk cache entry.
+        if prepared.build_system == "gradle":
+            self._restart_preparation = (request, prepared)
+        else:
+            self.save_cache(prepared, request)
 
     def create_attempt_directory(self, attempt_id: str) -> Path:
         directory = Path(
@@ -213,10 +233,31 @@ class ProjectLaunchPipeline:
         *,
         attempt_directory: Path,
     ) -> PreparedProjectLaunch:
+        try:
+            return self._prepare(context, request, attempt_directory=attempt_directory)
+        except ProbeConfigurationChanged as error:
+            raise LaunchPipelineFailure(error.error_code, str(error), retryable=True,
+                suggested_next_step=error.suggested_next_step, context=error.context) from error
+
+    def _prepare(
+        self, context: LaunchContext, request: ProjectLaunchRequest, *, attempt_directory: Path,
+    ) -> PreparedProjectLaunch:
         context.check_cancelled()
         imported = self._launch_intent(request)
         context.set_intent(imported.intent)
         context.transition(LaunchPhase.RESOLVING_BUILD)
+
+        pending, self._restart_preparation = self._restart_preparation, None
+        if pending and pending[0] is request:
+            fresh = pending[1]
+            context.set_build_plan(BuildPlan(build_system=fresh.build_system,
+                build_root=fresh.jdt_build_world_plan.project_root,
+                target_module=str(fresh.jdt_build_world_plan.module_root),
+                build_java_executable=fresh.build_jdk.java_executable,
+                compile_required=False, provider_options={"probe_cache_reused": True}))
+            context.transition(LaunchPhase.RESOLVING_RUNTIME)
+            context.set_jvm_launch_plan(fresh.jvm_plan)
+            return replace(fresh, attempt_directory=attempt_directory)
 
         has_maven = (request.project_path / "pom.xml").is_file()
         has_gradle = gradle_build_root(request.project_path) is not None
@@ -296,10 +337,10 @@ class ProjectLaunchPipeline:
                 jvm_plan=plan,
                 command=command,
                 warnings=(
-                    "Reused the persisted Probe Build World; the build tool "
-                    "was not invoked.",
+                    "Reused the persisted Probe Build World; no new Probe was needed.",
                     *compiler_check_warnings(cached.jdt_plan.skipped_compiler_checks),
                     *preparation_warnings(cached.jdt_plan.skipped_build_steps),
+                    *native_compiler_warnings(cached.jdt_plan.modules),
                 ),
                 attempt_directory=attempt_directory,
                 jdt_build_world_plan=cached.jdt_plan,
@@ -308,6 +349,8 @@ class ProjectLaunchPipeline:
                 launch_intent=imported.intent,
                 build_preferences_identity=preferences_identity,
             )
+        changes = getattr(self._launch_cache, "last_miss_details", {}).get("changed_inputs", ())
+        cache_warnings = tuple(f"Probe input {item['change']}: {item['path']}" for item in changes)
         if build_system == "gradle":
             try:
                 prepared = self._prepare_gradle(
@@ -318,17 +361,18 @@ class ProjectLaunchPipeline:
                     attempt_directory=attempt_directory,
                 )
                 return self._stabilize(replace(
-                    prepared,
+                    prepared, warnings=(*prepared.warnings, *cache_warnings),
                     build_preferences_identity=preferences_identity,
                 ))
             except GradleProbeError as error:
                 raise LaunchPipelineFailure(
                     error.error_code,
                     str(error),
-                    retryable=False,
-                    suggested_next_step=(
-                        "Correct the Gradle Wrapper/Probe input and retry launch."
-                    ),
+                    context=error.context,
+                    retryable=error.error_code in {"BUILD_TIMEOUT", "GRADLE_NETWORK_TIMEOUT"},
+                    suggested_next_step=gradle_next_step(error.context) or ("Disable in-place patching before retrying launch."
+                                         if error.context.get("source_rewrite") else
+                                         "Correct the Gradle Wrapper/Probe input and retry launch."),
                 ) from error
         standalone_module_warning: tuple[str, ...] = ()
         try:
@@ -349,7 +393,7 @@ class ProjectLaunchPipeline:
             context,
             preferences=preferences,
             explicit_reference=None,
-            for_build=True,
+            for_build=True, build_project=(request.project_path, "maven"),
             explicit_option="build_java_home" if request.build_java_home else None,
             cwd=workspace.build_root,
             build_log=build_log,
@@ -372,7 +416,7 @@ class ProjectLaunchPipeline:
         return self._stabilize(replace(
             prepared,
             warnings=tuple(dict.fromkeys((*imported.warnings, *preferences.warnings,
-                                          *standalone_module_warning, *prepared.warnings))),
+                                          *standalone_module_warning, *cache_warnings, *prepared.warnings))),
             build_preferences_identity=preferences_identity,
         ))
 
@@ -383,49 +427,81 @@ class ProjectLaunchPipeline:
         settings_input = settings if settings is not None else Path.home() / ".m2/settings.xml"
         if settings is None and settings_input.is_file():
             settings = settings_input
+        configuration = ProbeConfiguration.capture(request.project_path, "maven", (
+            workspace.root_pom, *(m.pom_file for m in workspace.modules), settings_input,
+            *((maven.home / "conf/settings.xml",) if maven.home is not None else ()),
+            *self._launch_cache.configuration_inputs(request.project_path, intent.launch_name),
+        ))
         local_repository = maven_local_repository(preferences, maven, settings)
         offline = "-o" in shlex.split(os.environ.get("MAVEN_ARGS", "")) or "--offline" in shlex.split(os.environ.get("MAVEN_ARGS", ""))
         prepared = probe.prepare(attempt_directory=directory / "probe",
             source_settings=settings, local_repository=local_repository, offline=offline)
         command = [*maven.argv_prefix, "--batch-mode", "-f", str(workspace.root_pom),
-            "-s", str(prepared.settings_file), f"-Dmaven.repo.local={local_repository}",
+            *prepared.settings_arguments, f"-Dmaven.repo.local={local_repository}",
             prepared.goal.replace("export-build-world", "export-reactor-world"),
-            f"-Djolink.probe.targetDirectory={module.directory}",
+            prepared.artifact_cache_argument,
+            f"-Djolink.probe.targetDirectory={module.directory if module else request.project_path}",
             f"-Djolink.probe.outputDirectory={prepared.output_directory}", "-Djolink.probe.scope=runtime"]
+        if module is None:
+            command.append(f"-Djolink.probe.mainClass={intent.main_class}")
         if offline: command.append("--offline")
         if preferences.active_profiles: command.extend(["-P", ",".join(preferences.active_profiles)])
-        context.set_build_plan(BuildPlan(build_system="maven", build_root=workspace.build_root,
-            target_module=module.relative_path, build_java_executable=build_jdk.java_executable,
-            compile_required=False))
+        build_plan = BuildPlan(build_system="maven", build_root=workspace.build_root,
+            target_module=module.relative_path if module else ".", build_java_executable=build_jdk.java_executable,
+            compile_required=False)
+        context.set_build_plan(build_plan)
         context.transition(LaunchPhase.RESOLVING_RUNTIME)
         try:
-            result = context.run_operation(BuildOperationSpec(argv=tuple(command),
+            result = run_reactor_probe(prepared, BuildOperationSpec(argv=tuple(command),
                 cwd=workspace.build_root, environment=self._java.maven_environment(build_jdk),
-                timeout_seconds=900, output_capture=log, operation_name="maven_module_probe"))
+                timeout_seconds=900, output_capture=log, operation_name="maven_module_probe"),
+                context.run_operation, maven=maven.argv_prefix, repository=local_repository,
+                profiles=preferences.active_profiles, offline=offline)
             if not result.succeeded:
+                prepared.check_failure(tests=False, log=log)
                 raise LaunchPipelineFailure("MAVEN_MODULE_PROBE_FAILED", "Maven module export failed.",
                     retryable=True, suggested_next_step="Inspect build.log_tail.")
-            modules = load_module_worlds(prepared.output_directory, module.directory, build_jdk, tests=False)
-            target = next(m for m in modules if Path(m["module_root"]) == module.directory)
-            snapshot = probe.load_snapshot(prepared, module_root=module.directory)
+            selected = module.directory if module else prepared.selected_module
+            if module is None:
+                context.set_build_plan(replace(build_plan, target_module=os.path.relpath(selected, workspace.build_root)))
+            modules = load_module_worlds(prepared.output_directory, selected, build_jdk, tests=False)
+            attach_maven_native(modules, target=selected, build_root=workspace.build_root, maven_argv=maven.argv_prefix,
+                settings=settings, local_repository=local_repository, offline=offline, profiles=preferences.active_profiles, tests=False)
+            target = next(m for m in modules if Path(m["module_root"]) == selected)
+            snapshot = probe.load_snapshot(prepared, module_root=selected)
+        except MavenResolutionError as error:
+            raise self._maven_failure(error) from error
+        except MavenProbeError as error:
+            if error.error_code == "AMBIGUOUS_BUILD_MODULE":
+                raise LaunchPipelineFailure(error.error_code, str(error), retryable=True, context=error.context,
+                    suggested_next_step="Use the application module's project_path or select an exact IDEA module.") from error
+            raise LaunchPipelineFailure(
+                error.error_code, str(error), retryable=False, context=error.context,
+                suggested_next_step=("Disable in-place patching before retrying launch."
+                                     if error.context.get("source_rewrite") else
+                                     "Inspect the Maven build configuration or use the project's Maven launch."),
+            ) from error
         finally:
             prepared.settings_file.unlink(missing_ok=True)
         roots = tuple(Path(p) for m in modules for p in m["source_roots"])
         resources = tuple(Path(p) for p in target["resource_roots"])
-        plan = JdtBuildWorldPlan(project_root=request.project_path, module_root=module.directory,
+        plan = JdtBuildWorldPlan(project_root=request.project_path, module_root=selected,
+            **main_module_fields(target),
             source_roots=roots, dependency_entries=tuple(Path(p) for p in target["classpath"]),
             processor_entries=tuple(Path(p) for p in target["processor_entries"]),
             processor_names=tuple(target.get("processor_names", ())),
             processor_options=target.get("processor_options", {}),
-            preparation_inputs=tuple(Path(p) for m in modules for p in m.get("preparation_inputs", ())),
-            preparation_roots=tuple(Path(p) for m in modules for p in m.get("preparation_roots", ())),
-            preparation_resource_sets=tuple(r for m in modules for r in m.get("preparation_resource_sets", ())),
+            **module_preparation_fields(modules),
             lombok_entries=tuple(dict.fromkeys(Path(p) for m in modules for p in m["lombok_entries"])),
             target_java_home=Path(target["target_java_home"]), source_encoding=target["source_encoding"],
-            source_level=target["source_level"], target_level=target["source_level"],
+            source_level=target["source_level"], target_level=target.get("target_level", target["source_level"]),
+            generated_source_directory=Path(target["generated_source_directory"])
+                if target.get("generated_source_directory") else None,
+            processor_source_roots=tuple(Path(p) for p in target["processor_source_roots"]),
             fingerprint="",  # Finalized from the shared compiler configuration in _stabilize.
             configuration_inputs=tuple(dict.fromkeys((
                 workspace.root_pom,
+                *descriptor_inputs(modules),
                 *(m.pom_file for m in workspace.modules),
                 *(Path(m["module_root"]) / "pom.xml" for m in modules),
                 settings_input,
@@ -433,13 +509,16 @@ class ProjectLaunchPipeline:
                 *(workspace.build_root / ".mvn" / name for name in
                   ("maven.config", "jvm.config", "extensions.xml")),
             ))),
-            configuration_environment_names=(), javac_executable=build_jdk.javac_executable,
+            configuration_environment_names=(),
+            javac_executable=Path(target.get("compiler_java_home") or build_jdk.home) / "bin" / build_jdk.javac_executable.name,
             method_parameters=target["method_parameters"],
             worker_min_heap_mb=max(m["worker_min_heap_mb"] for m in modules),
             worker_max_heap_mb=max(m["worker_max_heap_mb"] for m in modules),
             skipped_compiler_checks=skipped_compiler_checks(modules),
             skipped_build_steps=skipped_preparation_steps(modules),
-            modules=modules if len(modules) > 1 or target.get("source_patterns") or target.get("processor_entries") or target.get("lombok_entries") else ())
+            modules=modules if len(modules) > 1 or any(target.get(key) for key in
+                ("source_patterns", "native_compile", "maven_post", "enable_preview", "add_modules")) else ())
+        plan = configuration.bind(plan, native=(snapshot,))
         runtime_jdk = self._select_runtime_java(
             context, intent, preferences, plan, build_jdk, log,
         )
@@ -455,12 +534,13 @@ class ProjectLaunchPipeline:
             generation_input_roots=(Path(target["output_directory"]),), generation_input_manifest={},
             resource_source_roots=resources, resource_input_manifest={},
             build_world_inputs=plan.configuration_inputs, jvm_plan=jvm, command=materialized,
-            warnings=(*compiler_check_warnings(plan.skipped_compiler_checks), *preparation_warnings(plan.skipped_build_steps)),
+            warnings=(*compiler_check_warnings(plan.skipped_compiler_checks), *preparation_warnings(plan.skipped_build_steps),
+                      *native_compiler_warnings(modules)),
             attempt_directory=directory, jdt_build_world_plan=plan, launch_intent=intent)
 
     @staticmethod
     def _stabilize(prepared: PreparedProjectLaunch) -> PreparedProjectLaunch:
-        from .configuration_inputs import maven_configuration_files, build_configuration_stamps
+        from .configuration_inputs import maven_configuration_files, build_configuration_stamps, plan_preparation_stamps
 
         plan = prepared.jdt_build_world_plan
         if plan is None:
@@ -478,9 +558,12 @@ class ProjectLaunchPipeline:
         )
         # Build choices and raw configuration invalidate Probe; only its actual
         # JDT inputs decide whether the compiled workspace needs rebuilding.
-        stable = replace(stable, configuration_stamps=build_configuration_stamps(
-            stable.project_root, prepared.build_system, stable.configuration_inputs
-        ))
+        if stable.configuration_stamps is None:
+            stable = replace(stable, configuration_stamps=build_configuration_stamps(
+                stable.project_root, prepared.build_system, stable.configuration_inputs
+            ))
+        if stable.preparation_baseline is None:
+            stable = replace(stable, preparation_baseline=plan_preparation_stamps(stable))
         return replace(
             prepared,
             jdt_build_world_plan=stable,
@@ -519,6 +602,11 @@ class ProjectLaunchPipeline:
         intent: Any,
     ) -> tuple[Any, Any, tuple[str, ...]]:
         workspace = self._maven.resolve_workspace(project_root)
+        if len(workspace.modules) > 1:
+            # A conventional path alone can belong to a different Java package.
+            # Keep a named module, otherwise let Maven select from effective roots.
+            named = self._maven.named_modules(workspace, intent)
+            return workspace, named[0] if len(named) == 1 else None, ()
         try:
             return (
                 workspace,
@@ -589,14 +677,14 @@ class ProjectLaunchPipeline:
             context,
             preferences=preferences,
             explicit_reference=None,
-            for_build=True,
+            for_build=True, build_project=(request.project_path, "gradle"),
             explicit_option="build_java_home" if request.build_java_home else None,
             cwd=project,
             build_log=build_log,
         )
         probe = ProductGradleProbe.load()
         version = wrapper_version(project)
-        wrapper = project / ("gradlew.bat" if os.name == "nt" else "gradlew")
+        wrapper = gradle_wrapper(project)
         if not wrapper.is_file():
             raise LaunchPipelineFailure(
                 "GRADLE_WRAPPER_UNAVAILABLE",
@@ -604,15 +692,12 @@ class ProjectLaunchPipeline:
                 retryable=True,
                 suggested_next_step="Restore the Gradle Wrapper and retry launch.",
             )
-        gradle_args = shlex.split(os.environ.get("GRADLE_ARGS", ""))
-        if any(value not in {"-o", "--offline"} for value in gradle_args):
-            raise LaunchPipelineFailure(
-                "GRADLE_ARGUMENTS_UNSUPPORTED",
-                "Only Gradle offline mode is supported through GRADLE_ARGS.",
-                retryable=False,
-                suggested_next_step="Remove unsupported GRADLE_ARGS and retry.",
-            )
-        offline = any(value in {"-o", "--offline"} for value in gradle_args)
+        gradle_args = gradle_arguments(project)
+        offline = gradle_args.offline
+        previous_inputs, choice = self._launch_cache.gradle_probe_inputs(request.project_path, imported.intent.launch_name)
+        configuration = ProbeConfiguration.capture(request.project_path, "gradle", (
+            *gradle_configuration_inputs(request.project_path), *previous_inputs,
+        ))
         prepared_probe = probe.prepare(
             attempt_directory / "gradle-probe", scope="runtime"
         )
@@ -637,64 +722,15 @@ class ProjectLaunchPipeline:
         resource_before = build_input_manifest((), resource_roots)
         source_before_ms = (time.monotonic() - manifest_started) * 1000
         context.transition(LaunchPhase.RESOLVING_RUNTIME)
-        try:
-            operation = context.run_operation(
-                BuildOperationSpec(
-                    argv=probe.command(
-                        wrapper=wrapper,
-                        prepared=prepared_probe,
-                        offline=offline,
-                        main_class=imported.intent.main_class,
-                        target_directory=request.project_path,
-                    ),
-                    cwd=project,
-                    environment=environment,
-                    timeout_seconds=600.0,
-                    output_capture=build_log,
-                    max_output_bytes=16 * 1024 * 1024,
-                    operation_name="gradle_runtime_bootstrap",
-                )
-            )
-            if operation.timed_out:
-                raise LaunchPipelineFailure(
-                    LaunchErrorCode.BUILD_TIMEOUT,
-                    "The supervised Gradle Runtime Bootstrap timed out.",
-                    retryable=True,
-                    suggested_next_step="Inspect build.log_tail and retry launch.",
-                )
-            if not operation.succeeded:
-                if prepared_probe.output_file.is_file():
-                    probe.load_model(prepared_probe)
-                raise LaunchPipelineFailure(
-                    LaunchErrorCode.BUILD_FAILED,
-                    "The supervised Gradle Runtime Bootstrap failed.",
-                    retryable=True,
-                    suggested_next_step="Inspect build.log_tail and retry launch.",
-                    context={"return_code": operation.return_code},
-                )
-            model = probe.load_model(prepared_probe)
-        finally:
-            probe.cleanup(prepared_probe)
-        manifest_started = time.monotonic()
-        source_after = self.source_manifest_fingerprint(source_roots)
-        resource_after = build_input_manifest((), resource_roots)
-        source_after_ms = (time.monotonic() - manifest_started) * 1000
-        if source_before != source_after:
-            raise LaunchPipelineFailure(
-                LaunchErrorCode.SOURCE_CHANGED_DURING_BUILD,
-                "Project Java sources changed while Gradle was building.",
-                retryable=True,
-                suggested_next_step="Wait for source edits to settle and retry.",
-            )
-        if resource_before != resource_after:
-            raise LaunchPipelineFailure(
-                LaunchErrorCode.SOURCE_CHANGED_DURING_BUILD,
-                "Project resources changed while Gradle was building.",
-                retryable=True,
-                suggested_next_step=(
-                    "Wait for resource edits to settle and retry launch."
-                ),
-            )
+        spec = BuildOperationSpec(
+            argv=probe.command(wrapper=wrapper, prepared=prepared_probe, arguments=gradle_args,
+                               main_class=imported.intent.main_class, target_directory=request.project_path),
+            cwd=project, environment=environment, timeout_seconds=600.0,
+            output_capture=build_log, max_output_bytes=16 * 1024 * 1024,
+            operation_name="gradle_runtime_bootstrap",
+        )
+        model = run_gradle_probe(probe, prepared_probe, spec, context.run_operation)
+        model = remember_choice(model, build_jdk.home, choice)
         configuration_inputs, environment_names = self._gradle_inputs(project)
         try:
             world = create_gradle_runtime_build_world(
@@ -710,6 +746,33 @@ class ProjectLaunchPipeline:
                 retryable=False,
                 suggested_next_step="Use the formal Gradle launch for this project.",
             ) from error
+        # The Probe runs source producers before exporting the model. Their
+        # writes are inputs to either backend, not concurrent user edits.
+        # JDT-only resource copying retains the pre/post observation below.
+        native = any("native_compile" in m for m in world.jdt_plan.modules)
+        manifest_started = time.monotonic()
+        source_after = self.source_manifest_fingerprint(source_roots)
+        resource_after = build_input_manifest((), resource_roots)
+        source_after_ms = (time.monotonic() - manifest_started) * 1000
+        generated = any(m["compileJava"].get("generatedSourceDependencies") for m in model.get("modules", ()))
+        if not (native or generated) and source_before != source_after:
+            raise LaunchPipelineFailure(
+                LaunchErrorCode.SOURCE_CHANGED_DURING_BUILD,
+                "Project Java sources changed while Gradle was building.",
+                retryable=True,
+                suggested_next_step="Wait for source edits to settle and retry.",
+            )
+        if not (native or generated) and resource_before != resource_after:
+            raise LaunchPipelineFailure(
+                LaunchErrorCode.SOURCE_CHANGED_DURING_BUILD,
+                "Project resources changed while Gradle was building.",
+                retryable=True,
+                suggested_next_step=(
+                    "Wait for resource edits to settle and retry launch."
+                ),
+            )
+        plan = configuration.bind(world.jdt_plan, native=(model,))
+        world = replace(world, configuration_inputs=plan.configuration_inputs, jdt_plan=plan)
         runtime_jdk = self._select_runtime_java(
             context, imported.intent, preferences, world.jdt_plan, build_jdk, build_log,
         )
@@ -724,6 +787,9 @@ class ProjectLaunchPipeline:
         plan = JvmLaunchPlan(
             java_executable=runtime_jdk.java_executable,
             classpath=world.runtime_classpath,
+            module_launch=world.module_launch,
+            module_name=world.runtime_module_name,
+            module_path=world.runtime_module_path,
             main_class=imported.intent.main_class,
             working_directory=imported.intent.working_directory,
             jvm_args=imported.intent.jvm_args,
@@ -753,14 +819,32 @@ class ProjectLaunchPipeline:
             jvm_plan=plan,
             command=command,
             warnings=tuple(dict.fromkeys((*imported.warnings, *preferences.warnings,
-                                         *compiler_check_warnings(world.jdt_plan.skipped_compiler_checks)))),
+                                         *compiler_check_warnings(world.jdt_plan.skipped_compiler_checks),
+                                         *native_compiler_warnings(world.jdt_plan.modules)))),
             attempt_directory=attempt_directory,
             jdt_build_world_plan=world.jdt_plan,
             source_manifest_fingerprint=source_after,
             source_manifest_before_ms=source_before_ms,
             source_manifest_after_ms=source_after_ms,
             launch_intent=imported.intent,
+            gradle_model=None if native else model,
         )
+
+    @staticmethod
+    def native_gradle_launch(prepared, facts):
+        """Translate the same export with Gradle's output roots and runtime classpath."""
+        plan = prepared.jdt_build_world_plan
+        world = create_gradle_runtime_build_world(model=facts, project_root=plan.project_root,
+            configuration_inputs=plan.configuration_inputs,
+            configuration_environment_names=plan.configuration_environment_names)
+        native = replace(world.jdt_plan, configuration_stamps=plan.configuration_stamps)
+        jvm = replace(prepared.jvm_plan, classpath=world.runtime_classpath, module_path=world.runtime_module_path)
+        old = compiler_check_warnings(plan.skipped_compiler_checks)
+        return ProjectLaunchPipeline._stabilize(replace(
+            prepared, gradle_model=None, jdt_build_world_plan=native, jvm_plan=jvm,
+            generation_input_roots=world.generation_input_roots, module_output=world.module_output,
+            resource_source_roots=world.resource_source_roots,
+            warnings=tuple(w for w in prepared.warnings if w not in old) + native_compiler_warnings(native.modules)))
 
     @staticmethod
     def _gradle_inputs(project: Path) -> tuple[tuple[Path, ...], tuple[str, ...]]:
@@ -866,6 +950,7 @@ class ProjectLaunchPipeline:
         preferences: IdeaBuildPreferences,
         explicit_reference: str | None,
         for_build: bool,
+        build_project=None,
         cwd: Path,
         build_log: Path,
         already_probed: JavaToolchainCandidate | None = None,
@@ -883,6 +968,9 @@ class ProjectLaunchPipeline:
             and (not for_build or already_probed.has_compiler)
         ):
             return replace(already_probed, source=candidates[0].source)
+        if for_build and build_project:
+            from .project_jdk import build_candidates
+            candidates = build_candidates(candidates, preferences, *build_project)
         selected, rejected = probe_java_candidates(
             self._java, candidates, cwd=cwd, log=build_log, run_operation=context.run_operation,
             for_build=for_build, operation_prefix="build" if for_build else "runtime",

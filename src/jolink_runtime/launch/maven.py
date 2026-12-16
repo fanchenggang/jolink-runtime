@@ -173,6 +173,15 @@ class MavenBuildSystemAdapter:
             modules=tuple(modules),
         )
 
+    @staticmethod
+    def named_modules(workspace: MavenWorkspace, intent: LaunchIntent) -> list[MavenModule]:
+        return [
+            module for module in workspace.modules
+            if module.packaging != "pom" and intent.ide_module_name and intent.ide_module_name in {
+                module.relative_path, module.directory.name, module.artifact_id, module.name,
+            }
+        ]
+
     def select_module(
         self,
         workspace: MavenWorkspace,
@@ -197,24 +206,11 @@ class MavenBuildSystemAdapter:
         if len(source_matches) > 1:
             self._raise_ambiguous(intent, source_matches)
 
-        if intent.ide_module_name:
-            module_name = intent.ide_module_name
-            name_matches = [
-                module
-                for module in modules
-                if module.packaging != "pom"
-                and module_name
-                in {
-                    module.relative_path,
-                    module.directory.name,
-                    module.artifact_id,
-                    module.name,
-                }
-            ]
-            if len(name_matches) == 1:
-                return name_matches[0]
-            if len(name_matches) > 1:
-                self._raise_ambiguous(intent, name_matches)
+        name_matches = self.named_modules(workspace, intent)
+        if len(name_matches) == 1:
+            return name_matches[0]
+        if len(name_matches) > 1:
+            self._raise_ambiguous(intent, name_matches)
 
         runnable = [
             module
@@ -731,7 +727,7 @@ class MavenBuildSystemAdapter:
                     f"or newer. Set java_home as well if the test/application JVM "
                     f"needs overriding. Alternatively correct the IDEA Maven Runner "
                     f"JDK / project SDK or JAVA_HOME shown by the selection source. "
-                    f"Explicit JDK choices are preserved; joLink does not switch JDKs automatically."
+                    f"Explicit JDK choices are preserved. Check the project compiler and available target JDKs."
                 ),
                 context={
                     "jdk_compatibility": {
@@ -748,7 +744,12 @@ class MavenBuildSystemAdapter:
                     }
                 },
             )
-        if build_major >= 9:
+        legacy = source_level < 8 or target_level < 8
+        if legacy:
+            # The bundled ECJ starts at Java 8. Maven runs its configured
+            # compiler for this scope, with its own source/target/toolchain.
+            platform_args = ()
+        elif build_major >= 9:
             if release_level is None and source_level != target_level:
                 raise MavenResolutionError(
                     LaunchErrorCode.FAST_COMPILE_MODEL_UNVERIFIED,
@@ -781,6 +782,7 @@ class MavenBuildSystemAdapter:
                 str(target_level),
             )
         return {
+            "native_legacy": legacy,
             "build_jdk_major": build_major,
             "runtime_jdk_major": runtime_major,
             "source_level": source_level,
@@ -845,6 +847,8 @@ class MavenBuildSystemAdapter:
         configuration: ET.Element,
     ) -> tuple[str, ...]:
         values: list[str] = []
+        if cls._config_text(configuration, "enablePreview").casefold() == "true":
+            values.append("--enable-preview")
         arguments = configuration.find("./{*}compilerArgs")
         if arguments is not None:
             values.extend(
@@ -874,7 +878,9 @@ class MavenBuildSystemAdapter:
                 argument
                 for configuration in configurations
                 for argument in cls._compiler_argument_values(configuration)
-            )
+            ),
+            fail_on_warning=any(cls._config_text(config, "failOnWarning").casefold() == "true"
+                                for config in configurations),
         )
 
     @classmethod
@@ -1107,10 +1113,10 @@ class MavenBuildSystemAdapter:
                 ),
             )
         level = int(match.group(1))
-        if level < 8:
+        if level < 1:
             raise MavenResolutionError(
                 LaunchErrorCode.FAST_COMPILE_MODEL_UNVERIFIED,
-                "Fast source update supports Java 8 or newer targets.",
+                "The effective Maven Java level is invalid.",
                 retryable=False,
                 suggested_next_step=(
                     "Use the formal Maven build and restart the application."

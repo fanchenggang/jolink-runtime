@@ -28,7 +28,7 @@ def test_test_tool_is_discoverable_and_its_schema_is_focused():
         "action",
         "project_path",
         "tests",
-        "source_files",
+        "source_files", "changes", "native_reports",
         "build_system",
         "java_home",
         "build_java_home",
@@ -39,6 +39,7 @@ def test_test_tool_is_discoverable_and_its_schema_is_focused():
         "test_file", "line", "groups", "baseline", "current",
         "package_prefix", "class_name", "offset", "limit",
         "test_run_id",
+        "test_task",
     }
     assert properties["action"]["default"] == "run"
     assert "tail" not in properties
@@ -81,6 +82,7 @@ def test_default_and_explicit_run_and_cancel_use_same_manager(
             "project_path": str(tmp_path),
             "tests": ["example.Test#works"],
             "timeout": 90,
+            "test_task": ":app:integrationTest",
         }
         if explicit_action:
             arguments["action"] = "run"
@@ -100,6 +102,7 @@ def test_default_and_explicit_run_and_cancel_use_same_manager(
         anyio.run(scenario)
         assert calls[0][1]["project_path"] == tmp_path
         assert calls[0][1]["tests"] == ["example.Test#works"]
+        assert calls[0][1]["test_task"] == ":app:integrationTest"
         assert (
             "timeout_seconds" not in calls[0][1]
         )  # Reply budget does not change Runner limit.

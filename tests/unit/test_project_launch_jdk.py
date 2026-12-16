@@ -118,7 +118,7 @@ def test_cached_world_uses_current_runtime_choice_and_arguments(cached_launch, s
     request = replace(f.request, build_system=system)
     if system == "gradle":
         (f.project / "build.gradle").write_text("plugins { id 'java' }")
-        (f.project / "gradlew").write_text("#!/bin/sh\n")
+        (f.project / ("gradlew.bat" if __import__("os").name == "nt" else "gradlew")).write_text("#!/bin/sh\n")
     if choice in {"idea_named", "explicit_override"}:
         idea_launch(f.project, "1.8")
     if choice == "idea_project":

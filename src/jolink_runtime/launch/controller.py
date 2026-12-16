@@ -21,6 +21,7 @@ from .contracts import (
 )
 from .process_supervisor import AttemptToken, OperationResult, ProcessSupervisor
 from .contracts import BuildOperationSpec
+from .application_completion import ApplicationCompleted
 
 
 class LaunchCancelled(RuntimeError):
@@ -170,6 +171,17 @@ class LaunchContext:
             )
         self.check_cancelled()
         return result
+
+
+class PreparationContext(LaunchContext):
+    """Use current build supervision without rewriting a running JVM's launch state."""
+
+    def transition(self, _value):
+        self.check_cancelled()
+
+    set_intent = transition
+    set_build_plan = transition
+    set_jvm_launch_plan = transition
 
 
 class LaunchController:
@@ -487,6 +499,13 @@ class LaunchController:
         snapshot["build"] = self.supervisor.snapshot(token)
         return snapshot
 
+    def preparation_context(self, attempt_id: str) -> PreparationContext:
+        with self._lock:
+            record = self._current
+            if record is None or record.attempt.attempt_id != attempt_id:
+                raise LaunchCancelled("Project launch generation is stale.")
+            return PreparationContext(self, record)
+
     def discard_terminal(self) -> bool:
         """Drop a fully settled terminal attempt before a direct launch."""
         with self._lock:
@@ -530,6 +549,11 @@ class LaunchController:
                 return False
             attempt = record.attempt
             attempt.process_state = RuntimeProcessState.EXITED
+            if exit_code == 0:
+                attempt.startup_state = "completed"
+                attempt.transition(LaunchPhase.COMPLETED)
+                attempt.completion = {"status": "completed", "exit_code": 0, "running": False}
+                return True
             attempt.transition(LaunchPhase.FAILED)
             attempt.error_code = LaunchErrorCode.JVM_EXITED.value
             attempt.error_message = (
@@ -577,6 +601,16 @@ class LaunchController:
                             ),
                         ),
                     )
+        except ApplicationCompleted as result:
+            with self._lock:
+                if self._current is record:
+                    if record.cancel_event.is_set():
+                        self._finish_cancelled_locked(record)
+                    else:
+                        record.attempt.process_state = RuntimeProcessState.EXITED
+                        record.attempt.startup_state = "completed"
+                        record.attempt.transition(LaunchPhase.COMPLETED)
+                        record.attempt.completion = result.data
         except LaunchCancelled:
             with self._lock:
                 if self._current is record:
@@ -585,18 +619,19 @@ class LaunchController:
             with self._lock:
                 if self._current is record:
                     self._fail_locked(record, error)
-        except Exception:
+        except Exception as error:
             with self._lock:
                 if self._current is record:
                     self._fail_locked(
                         record,
                         LaunchPipelineFailure(
-                            LaunchErrorCode.LAUNCH_WORKER_FAILED,
-                            "The project-launch worker failed unexpectedly.",
-                            retryable=True,
-                            suggested_next_step=(
+                            getattr(error, "error_code", LaunchErrorCode.LAUNCH_WORKER_FAILED),
+                            str(error) if hasattr(error, "error_code") else "The project-launch worker failed unexpectedly.",
+                            retryable=getattr(error, "retryable", True),
+                            context=getattr(error, "context", {}),
+                            suggested_next_step=getattr(error, "suggested_next_step", (
                                 "Inspect the bounded build log and retry run."
-                            ),
+                            )),
                         ),
                     )
         finally:

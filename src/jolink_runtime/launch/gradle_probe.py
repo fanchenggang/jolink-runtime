@@ -8,15 +8,75 @@ import json
 import os
 import re
 import secrets
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .configuration_inputs import gradle_directory_files
+from .toolchain import wrapper_argv
+
+# Project isolation requires configuration caching. Disable both for these
+# cross-project inspections only; leave the project's own build unchanged.
+NO_CONFIGURATION_CACHE = (
+    "-Dorg.gradle.configuration-cache=false", "-Dorg.gradle.unsafe.configuration-cache=false",
+    "-Dorg.gradle.isolated-projects=false", "-Dorg.gradle.unsafe.isolated-projects=false",
+)
+
 
 class GradleProbeError(RuntimeError):
-    def __init__(self, error_code: str, message: str) -> None:
+    def __init__(self, error_code: str, message: str, *, context: dict | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.context = context or {}
+
+
+@dataclass(frozen=True)
+class GradleArguments:
+    offline: bool = False
+    init_scripts: tuple[Path, ...] = ()
+
+    def argv(self):
+        for script in self.init_scripts:
+            yield "-I"
+            yield str(script)
+        if self.offline:
+            yield "--offline"
+
+
+def gradle_arguments(root: Path, value: str | None = None) -> GradleArguments:
+    """Resolve user init scripts against the same directory as the Gradle process."""
+    tokens = shlex.shlex(os.environ.get("GRADLE_ARGS", "") if value is None else value, posix=True)
+    tokens.whitespace_split = True
+    tokens.commenters = ""
+    if os.name == "nt":
+        tokens.escape = ""  # Preserve Windows path separators.
+    offline = False
+    scripts = []
+    try:
+        for token in tokens:
+            if token in ("-o", "--offline"):
+                offline = True
+                continue
+            if token in ("-I", "--init-script"):
+                path = next(tokens, "")
+            elif token.startswith("--init-script="):
+                path = token.partition("=")[2]
+            elif token.startswith("-I"):
+                path = token[2:].removeprefix("=")
+            else:
+                raise ValueError
+            if not path or path.startswith("-"):
+                raise ValueError
+            script = root / Path(path).expanduser()
+            if not script.is_file():
+                raise GradleProbeError("GRADLE_INIT_SCRIPT_UNAVAILABLE",
+                                       "A Gradle init script specified in GRADLE_ARGS is missing or not a file.")
+            scripts.append(script.resolve())
+    except ValueError:
+        raise GradleProbeError("GRADLE_ARGUMENTS_UNSUPPORTED",
+                               "Use --offline or -I/--init-script with a local file in GRADLE_ARGS.") from None
+    return GradleArguments(offline, tuple(scripts))
 
 
 @dataclass(frozen=True)
@@ -114,10 +174,11 @@ class ProductGradleProbe:
         *,
         wrapper: Path,
         prepared: PreparedGradleProbe,
-        offline: bool,
+        arguments: GradleArguments,
         scope: str | None = None,
         main_class: str | None = None,
         tests: tuple[str, ...] = (),
+        test_task: str = "",
         target_directory: Path | None = None,
     ) -> tuple[str, ...]:
         scope = prepared.scope if scope is None else scope
@@ -127,10 +188,12 @@ class ProductGradleProbe:
                 "The Gradle Probe scope is invalid.",
             )
         command = [
-            str(wrapper),
+            *wrapper_argv(wrapper),
             "--no-daemon",
-            "--no-configuration-cache",
+            "--no-scan",
+            *NO_CONFIGURATION_CACHE,
             "--stacktrace",
+            *arguments.argv(),
             "-I",
             str(prepared.init_script),
             f"-Djolink.gradle.probeJar={prepared.probe_jar}",
@@ -141,12 +204,12 @@ class ProductGradleProbe:
             "-Djolink.gradle.slowCompileMillis=0",
             f"-Djolink.gradle.scope={scope}",
         ]
-        if offline:
-            command.append("--offline")
         if main_class:
             command.append(f"-Djolink.gradle.mainClass={main_class}")
         if tests:
             command.append("-Djolink.gradle.testClasses=" + ",".join(tests))
+        if test_task:
+            command.append("-Djolink.gradle.testTask=" + test_task)
         if target_directory is not None:
             command.append(f"-Djolink.gradle.targetDirectory={target_directory.resolve()}")
         command.append(prepared.task_name)
@@ -161,9 +224,15 @@ class ProductGradleProbe:
                 "The Gradle Probe did not produce a valid private model.",
             ) from error
         if model.get("ok") is not True:
+            if model.get("errorCode") == "ERROR_PRONE_IN_PLACE":
+                raise GradleProbeError(
+                    "GRADLE_COMPILE_CONFIGURATION_UNMODELED", model["message"],
+                    context={"source_rewrite": "Error Prone IN_PLACE"},
+                )
             raise GradleProbeError(
                 str(model.get("errorCode", "GRADLE_BUILD_WORLD_UNSUPPORTED")),
                 str(model.get("message", "The Gradle Build World is unsupported.")),
+                context={"test_task_candidates": model["test_task_candidates"]} if "test_task_candidates" in model else None,
             )
         if (
             model.get("schema") != "jolink.gradle-build-world-probe.v1"
@@ -190,7 +259,7 @@ class ProductGradleProbe:
 
 
 def wrapper_version(project: Path) -> str:
-    properties = project / "gradle/wrapper/gradle-wrapper.properties"
+    properties = gradle_wrapper(project).parent / "gradle/wrapper/gradle-wrapper.properties"
     try:
         text = properties.read_text(encoding="utf-8")
     except OSError as error:
@@ -207,12 +276,25 @@ def wrapper_version(project: Path) -> str:
     return match.group(1)
 
 
-def gradle_build_root(project: Path) -> Path | None:
-    """A subproject uses its owning build's Wrapper and settings."""
+def gradle_wrapper(project: Path) -> Path:
+    """The Wrapper selects a distribution, not the build/settings directory."""
+    name = "gradlew.bat" if os.name == "nt" else "gradlew"
     for root in (project, *project.parents):
-        if any((root / name).is_file() for name in ("gradlew", "gradlew.bat")):
+        if (root / name).is_file():
+            return root / name
+    return project / name
+
+
+def gradle_build_root(project: Path) -> Path | None:
+    wrapper = gradle_wrapper(project)
+    if not wrapper.is_file():
+        return None
+    for root in (project, *project.parents):
+        if any((root / name).is_file() for name in ("settings.gradle", "settings.gradle.kts")):
             return root
-    return None
+    if any((project / name).is_file() for name in ("build.gradle", "build.gradle.kts")):
+        return project
+    return wrapper.parent
 
 
 def environment_input_stamps(names) -> dict[str, str]:
@@ -221,7 +303,8 @@ def environment_input_stamps(names) -> dict[str, str]:
 
 
 def gradle_configuration_inputs(project: Path) -> tuple[Path, ...]:
-    root = project.expanduser().resolve(strict=True)
+    entry = project.expanduser().resolve(strict=True)
+    root = gradle_build_root(entry) or entry
     gradle_home = (
         Path(os.environ.get("GRADLE_USER_HOME", str(Path.home() / ".gradle")))
         .expanduser()
@@ -239,14 +322,22 @@ def gradle_configuration_inputs(project: Path) -> tuple[Path, ...]:
         gradle_home / "gradle.properties",
         gradle_home / "init.gradle",
         gradle_home / "init.gradle.kts",
+        gradle_home / "init.d",
+        *gradle_arguments(root).init_scripts,
         Path(__file__).parent / "gradle-build-world-probe-lock.json",
+        Path(__file__).parent / "jdt-product-candidate.json",
     ]
+    # Include the borrowed Wrapper too; its version/JAR can change independently
+    # of this build's settings. Missing local wrappers track a later replacement.
+    candidates.extend(directory / relative for directory in (root, gradle_wrapper(root).parent)
+                      for relative in ("gradlew", "gradlew.bat", "gradle/wrapper/gradle-wrapper.properties",
+                                       "gradle/wrapper/gradle-wrapper.jar"))
+    candidates.extend(entry / name for name in ("build.gradle", "build.gradle.kts", "gradle.properties",
+                                                "settings.gradle", "settings.gradle.kts"))
     candidates.extend(path for path in root.glob("*.gradle") if path.is_file())
     candidates.extend(path for path in root.glob("*.gradle.kts") if path.is_file())
-    for directory in (root / "gradle", gradle_home / "init.d"):
-        if directory.is_dir():
-            candidates.extend(path for path in directory.rglob("*.gradle") if path.is_file())
-            candidates.extend(path for path in directory.rglob("*.gradle.kts") if path.is_file())
+    candidates.extend(path for path in gradle_directory_files(root / "gradle")
+                      if path.name.endswith((".gradle", ".gradle.kts")))
     return tuple(dict.fromkeys(path.resolve(strict=False) for path in candidates))
 
 
@@ -255,7 +346,9 @@ def gradle_configuration_environment_names() -> tuple[str, ...]:
         sorted(
             {
                 "GRADLE_USER_HOME",
+                "GRADLE_ARGS",
                 "GRADLE_OPTS",
+                "JAVA_TOOL_OPTIONS",
                 "JAVA_OPTS",
                 *(
                     name
@@ -269,6 +362,8 @@ def gradle_configuration_environment_names() -> tuple[str, ...]:
 
 __all__ = [
     "GradleProbeError",
+    "GradleArguments",
+    "gradle_arguments",
     "PreparedGradleProbe",
     "ProductGradleProbe",
     "gradle_configuration_inputs",

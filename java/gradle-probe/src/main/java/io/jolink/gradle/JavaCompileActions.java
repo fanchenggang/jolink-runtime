@@ -1,0 +1,187 @@
+package io.jolink.gradle;
+
+import io.jolink.compiler.ErrorPronePatching;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.gradle.api.Action;
+import org.gradle.api.internal.GeneratedSubclasses;
+import org.gradle.api.internal.TaskInputsInternal;
+import org.gradle.api.internal.project.ProjectInternal;
+import org.gradle.api.internal.project.taskfactory.TaskActionFactory;
+import org.gradle.api.internal.project.taskfactory.TaskClassInfo;
+import org.gradle.api.internal.project.taskfactory.TaskClassInfoStore;
+import org.gradle.api.tasks.compile.JavaCompile;
+import org.gradle.api.Task;
+import org.gradle.internal.reflect.Instantiator;
+import org.gradle.internal.service.ServiceRegistry;
+import org.gradle.process.CommandLineArgumentProvider;
+
+/** Compare the configured task to the stock compiler of this Gradle distribution. */
+final class JavaCompileActions {
+    static final class CheckPatching implements Action<Task> {
+        private final java.nio.file.Path output;
+        CheckPatching(java.nio.file.Path output) { this.output = output; }
+
+        @Override public void execute(Task task) {
+            if (ErrorPronePatching.inPlace(((JavaCompile) task).getOptions().getAllCompilerArgs())) {
+                ErrorPronePatching.report(output);
+                throw new org.gradle.api.GradleException(ErrorPronePatching.MESSAGE);
+            }
+        }
+    }
+
+    private List<Class<?>> stock;
+
+    static Set<Task> sourceProducers(JavaCompile task) throws Exception {
+        DeclaredOutputs.Inputs inputs = new DeclaredOutputs.Inputs();
+        inputs.read(task.getSource());
+        Set<Task> producers = new LinkedHashSet<>();
+        inputs.followProducers(task, producers, new LinkedHashSet<>());
+        return producers;
+    }
+
+    static boolean dependsOn(Task task, Task dependency, Set<Task> seen) {
+        if (task == dependency) return true;
+        if (!seen.add(task)) return false;
+        for (Task parent : CompositeProjects.taskDependencies(task))
+            if (dependsOn(parent, dependency, seen)) return true;
+        return false;
+    }
+
+    // Gradle exposes doFirst, the compiler and doLast as one ordered list.
+    // Only a prefix of understood configuration actions is representable.
+    // Never replay arbitrary build scripts or drop post-compile transformations.
+    private List<String> configuredArguments(JavaCompile task, Map<String, Object> model)
+            throws ReflectiveOperationException {
+        if (GeneratedSubclasses.unpack(task.getClass()) != JavaCompile.class) return null;
+        if (stock == null) {
+            ServiceRegistry services = ((ProjectInternal) task.getProject()).getServices();
+            Instantiator instances = services.get(Instantiator.class);
+            TaskClassInfo info = services.get(TaskClassInfoStore.class).getTaskClassInfo(JavaCompile.class);
+            // gradleApi() relocates this method's Guava ImmutableList return
+            // type; the actual Gradle distribution does not. Use the common List.
+            List<?> factories = (List<?>) TaskClassInfo.class.getMethod("getTaskActionFactories").invoke(info);
+            stock = new ArrayList<>();
+            for (Object f : factories) stock.add(((TaskActionFactory) f).create(instances).getClass());
+        }
+        List<Action<? super Task>> actions = task.getActions();
+        int prefix = actions.size() - stock.size();
+        if (prefix < 0) return null;
+        for (int i = 0; i < stock.size(); i++)
+            if (actions.get(prefix + i).getClass() != stock.get(i)) return null;
+
+        List<Action<? super Task>> configure = new ArrayList<>();
+        for (int i = 0; i < prefix; i++) {
+            Action<? super Task> action = actions.get(i);
+            String type = implementation(action);
+            if (type.equals(CheckPatching.class.getName())) continue;
+            model.put("compilerSetupActions", true);
+            switch (type) {
+                case "org.springframework.boot.gradle.plugin.JavaPluginAction$AdditionalMetadataLocationsConfigurer":
+                    // Let the installed plugin determine processor presence,
+                    // source-set locations and argument syntax for its version.
+                    configure.add(action);
+                    break;
+                case "net.ltgt.gradle.errorprone.ErrorPronePlugin$ConfigureForkingTaskAction":
+                    // Only selects the javac process. Keep the plugin's actual
+                    // ArgumentProviders for the shared compiler policy below.
+                    break;
+                default:
+                    return null;
+            }
+        }
+        List<String> original = task.getOptions().getCompilerArgs();
+        if (configure.isEmpty()) return new ArrayList<>(original);
+        task.getOptions().setCompilerArgs(new ArrayList<>(original));
+        try {
+            for (Action<? super Task> action : configure) action.execute(task);
+            return new ArrayList<>(task.getOptions().getCompilerArgs());
+        } finally {
+            task.getOptions().setCompilerArgs(original);
+        }
+    }
+
+    private static String implementation(Action<?> action) {
+        Class<?> type = action.getClass();
+        if (!type.getName().equals("org.gradle.api.internal.AbstractTask$TaskActionWrapper"))
+            return type.getName();
+        try {
+            Field delegate = type.getDeclaredField("action");
+            delegate.setAccessible(true);
+            return delegate.get(action).getClass().getName();
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            return ""; // unknown Gradle wrapper: let the original task run
+        }
+    }
+
+    void describe(JavaCompile task, Map<String, Object> model) throws Exception {
+        List<String> arguments = configuredArguments(task, model);
+        boolean custom = arguments == null;
+        if (custom) model.put("customCompileActions", true);
+        List<CommandLineArgumentProvider> providers = task.getOptions().getCompilerArgumentProviders();
+        if (custom) arguments = new ArrayList<>(task.getOptions().getCompilerArgs());
+        for (CommandLineArgumentProvider provider : providers)
+            for (String argument : provider.asArguments()) arguments.add(argument);
+        model.put("compilerArgsPrivate", arguments);
+        model.put("compilerArgumentProviderCount", providers.size());
+        model.put("compilerArgumentProvidersUnmodeled", false);
+        // Standard JavaCompile actions can still depend on source producers.
+        // Keep their original inputs, including empty file trees, for warm builds.
+        DeclaredOutputs.Inputs sources = new DeclaredOutputs.Inputs();
+        sources.read(task.getSource());
+        Set<String> generated = new LinkedHashSet<>();
+        Set<Task> producers = new LinkedHashSet<>();
+        sources.followProducers(task, producers, generated);
+        if (!generated.isEmpty()) {
+            model.put("generatedSourceDependencies", true);
+            // These tasks now run during preparation. Observe their own input
+            // selections and outputs, not the consuming JavaCompile's sources.
+            // A grammar edit or removed output must prepare resources again.
+            DeclaredOutputs.Inputs preparation = new DeclaredOutputs.Inputs();
+            for (Task producer : producers) {
+                preparation.add(CompositeProjects.taskInputs(producer));
+                preparation.add(CompositeProjects.taskFiles(producer, true));
+            }
+            Map<String,Object> facts = new LinkedHashMap<>();
+            preparation.exportTo(facts);
+            model.put("sourcePreparation", facts);
+        }
+        if (!custom && providers.isEmpty() && arguments.isEmpty() && generated.isEmpty()) return;
+        // Only inputs registered by the build, not JavaCompile's annotated source
+        // and classpath. Keep the file tree (including its filters) even when empty.
+        DeclaredOutputs.Inputs inputs = new DeclaredOutputs.Inputs();
+        if (!generated.isEmpty()) {
+            inputs.files.addAll(sources.files);
+            inputs.trees.addAll(sources.trees);
+        }
+        for (Method visit : TaskInputsInternal.class.getMethods()) {
+            if (!visit.getName().equals("visitRegisteredProperties")) continue;
+            // Gradle 7 and 8 moved the visitor interface and changed its method
+            // signature. Both end the file-property callback with (value, fileType).
+            Class<?> visitor = visit.getParameterTypes()[0];
+            Object collector = ArgumentProviderInputs.visitor(task, visitor, inputs);
+            if (!providers.isEmpty()) {
+                // Ask Gradle to visit just the providers' annotated properties (not
+                // the whole compiler classpath). File/directory inputs can change
+                // the emitted flags without any change to sources or build scripts.
+                DeclaredOutputs.Inputs declared = ArgumentProviderInputs.collect(task, providers);
+                inputs.files.addAll(declared.files);
+                inputs.trees.addAll(declared.trees);
+                if (!declared.files.isEmpty() || !declared.trees.isEmpty()) model.put("fileBackedCompilerArguments", true);
+            }
+            visit.invoke(task.getInputs(), collector);
+            inputs.followProducers(task, new HashSet<>(), generated);
+            model.put("extraGeneratedPaths", generated);
+            inputs.exportTo(model);
+            return;
+        }
+        throw new IllegalStateException("Gradle cannot expose registered JavaCompile inputs: " + task.getPath());
+    }
+}

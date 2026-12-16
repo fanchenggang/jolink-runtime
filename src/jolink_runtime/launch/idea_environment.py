@@ -184,6 +184,12 @@ class IdeaEnvironmentImporter:
             jdk_homes_by_name=jdk_homes,
         )
 
+    def registered_jdk_homes(self) -> tuple[Path, ...]:
+        """Installed target platforms, independent of a project's chosen JDK."""
+        return tuple(dict.fromkeys(
+            home for homes in self._read_jdk_tables([]).values() for home in homes
+        ))
+
     @staticmethod
     def _project_jdk(misc: ET.Element | None) -> str | None:
         if misc is not None:

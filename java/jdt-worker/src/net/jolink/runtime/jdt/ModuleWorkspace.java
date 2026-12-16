@@ -13,6 +13,7 @@ final class ModuleWorkspace {
     final Set<IProject> testProjects = new HashSet<>();
     boolean reopened;
     private IWorkspace workspace;
+    private final Map<String, WorkerApplication> workers = new LinkedHashMap<>();
     private final Set<String> processorInvalidations = new LinkedHashSet<>();
 
     void invalidateProcessors(Collection<String> names) {
@@ -44,6 +45,10 @@ final class ModuleWorkspace {
             String prefix = name + ".";
             String processors = properties.getProperty(prefix + "processors");
             String tests = properties.getProperty(prefix + "tests");
+            module.configureModules(properties.getProperty(prefix + "module_path"),
+                    properties.getProperty(prefix + "patch_module"),
+                    properties.getProperty(prefix + "add_reads"), properties.getProperty(prefix + "add_exports"),
+                    properties.getProperty(prefix + "add_modules"), Boolean.parseBoolean(properties.getProperty(prefix + "enable_preview")));
             module.initialize(Paths.get(properties.getProperty(prefix + "classpath")),
                     properties.getProperty(prefix + "encoding"),
                     properties.getProperty(prefix + "level"),
@@ -51,7 +56,22 @@ final class ModuleWorkspace {
                     processors == null ? null : Paths.get(processors),
                     tests == null ? null : Paths.get(tests), reopened);
             module.configureProcessorSettings(properties.getProperty(prefix + "apt_settings"));
+            workers.put(name, module);
         }
+    }
+
+    String moduleMetadata() throws Exception {
+        List<String> entries = new ArrayList<>();
+        for (Map.Entry<String, WorkerApplication> entry : workers.entrySet())
+            entries.add(json(entry.getKey()) + ":" + entry.getValue().moduleMetadata());
+        return "{" + String.join(",", entries) + "}";
+    }
+
+    String modulePackages() {
+        List<String> entries = new ArrayList<>();
+        for (IProject project : projects)
+            entries.add(json(project.getName()) + ":" + JavaModuleSupport.runtimePackages(project));
+        return "{" + String.join(",", entries) + "}";
     }
 
     String build(int kind, String requested, List<String> touched, NullProgressMonitor monitor) throws Exception {
@@ -94,10 +114,8 @@ final class ModuleWorkspace {
         List<String> diagnostics = new ArrayList<>(), details = new ArrayList<>();
         int errors = 0, testErrors = 0;
         for (IProject project : projects) {
-            for (IMarker marker : project.findMarkers(IMarker.PROBLEM, true, IResource.DEPTH_INFINITE)) {
-                if (marker.getAttribute(IMarker.SEVERITY, -1) != IMarker.SEVERITY_ERROR) continue;
+            for (ProblemDiagnostic diagnostic : ProblemDiagnostic.errors(project)) {
                 errors++;
-                ProblemDiagnostic diagnostic = new ProblemDiagnostic(marker);
                 if (testProjects.contains(project) || diagnostic.resource.startsWith("test-src/")) testErrors++;
                 if (details.size() < 128) {
                     details.add(diagnostic.detailJson().replace("\"resource\":", "\"module\":" + json(project.getName()) + ",\"resource\":"));

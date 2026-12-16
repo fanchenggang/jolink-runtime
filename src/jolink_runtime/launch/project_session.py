@@ -603,6 +603,7 @@ class JavaProjectSession:
         self.generations = GenerationStore(self.root / "generation-store")
         self.compile_ready = False
         self.compile_session: Any | None = None
+        self.maven_post = None
         self.jdt_bootstrap_state = "not_configured"
         self.jdt_unavailable_reason: str | None = None
         self.jdt_unavailable_details: dict[str, object] = {}
@@ -881,6 +882,7 @@ class JavaProjectSession:
         with self._lock:
             if self.compile_session is expected:
                 self.compile_session = None
+                self.maven_post = None
                 self.compile_ready = False
 
     def retain_directory(self, directory: Path) -> None:
@@ -921,6 +923,8 @@ class JavaProjectSession:
                 })
             return {
                 "compile_ready": self.compile_ready,
+                **({"compile_backend": self.compile_session.strategy}
+                   if getattr(self.compile_session, "strategy", None) else {}),
                 "jdt_bootstrap_state": self.jdt_bootstrap_state,
                 "jdt_bootstrap_reused": self._jdt_bootstrap_reused,
                 "jdt_bootstrap_build_kind": self._jdt_bootstrap_build_kind,
@@ -975,6 +979,7 @@ class JavaProjectSession:
             self._retained_directories.clear()
             compile_session = self.compile_session
             self.compile_session = None
+            self.maven_post = None
             self.compile_ready = False
             reload_worker = self._reload_worker
             workspace_lease = self._jdt_workspace_lease

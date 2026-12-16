@@ -3,19 +3,80 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 
 from .build_world_identity import build_world_fingerprint
+from .java_source_layout import source_relative_path
 from .jdt_compile_session import (
     PersistentJdtCompileSession,
     discover_target_system_entries,
     lombok_worker_jvm_arguments,
 )
 from .jdt_modules import ModuleCompileSession, compilation_modules, module_name, module_resources
+from .gradle_native_session import GradleNativeSession
+from .native_compile_session import NativeCompileSession
+from .maven_native_session import MavenNativeSession
+from .gradle_probe import environment_input_stamps
+
+logger = logging.getLogger(__name__)
+
+
+def indexed_tests_match(model, module_root, paths, *, store=None):
+    """Match the selected test mirror only, never main or upstream test outputs."""
+    modules = getattr(model, "modules", ())
+    prefix = module_name(module_root) + "_test/src/" if modules else "test-src/"
+    target = next((m for m in modules if Path(m["module_root"]) == module_root), {})
+    encoding = target.get("test_compiler", {}).get("source_encoding", model.source_encoding)
+    missing = set(paths)
+    filenames = {path.rsplit("/", 1)[-1] for path in missing}
+    if store is None:
+        entries = model.indexed_sources(filenames)
+    else:
+        entries = store.source_index(model.project_root, module_root).items()
+    for original, (relative, stamp) in entries:
+        if not relative.startswith(prefix) or relative.rsplit("/", 1)[-1] not in filenames:
+            continue
+        source = Path(original)
+        if not any(source.is_relative_to(root) for root in model.test_source_roots):
+            continue
+        current = PersistentJdtCompileSession._source_stamp(source)
+        if current is None:
+            continue
+        path = relative[len(prefix):]
+        if current != tuple(stamp):
+            # An edit can change the declaration without moving the file.
+            declared = source_relative_path(source.read_bytes(), source.name, encoding)
+            if declared is None:
+                continue
+            path = declared.as_posix()
+        missing.discard(path)
+        if not missing:
+            return True
+    return False
+
+
+def module_compiler_options(model):
+    return {name: getattr(model, name, default) for name, default in (
+        ("module_name", None), ("module_descriptor", None), ("module_path", ()),
+        ("patch_module", None), ("add_reads", ()), ("add_exports", ()),
+    )}
+
+
+def _native_configuration(model):
+    if not any("native_compile" in m for m in model.modules):
+        return None
+    kind = "maven_native" if any("maven" in m["native_compile"] for m in model.modules) else "gradle_native"
+    return {kind: True, "modules": model.modules,
+            "configuration_stamps": model.configuration_stamps or {},
+            "environment_stamps": environment_input_stamps(model.configuration_environment_names)}
 
 
 def launch_compilation_configuration(plan):
+    native = _native_configuration(plan)
+    if native:
+        return native
     return capture_compilation_configuration(
         target_java_home=plan.target_java_home, modules=plan.modules,
         target_module=plan.module_root,
@@ -24,12 +85,18 @@ def launch_compilation_configuration(plan):
         method_parameters=plan.method_parameters,
         processor_entries=plan.processor_entries, processor_names=plan.processor_names,
         processor_options=plan.processor_options,
+        generated_source_directory=plan.generated_source_directory,
+        processor_source_roots=plan.processor_source_roots,
         java_agents=tuple(f"{path}=ECJ" for path in plan.lombok_entries),
         min_heap_mb=plan.worker_min_heap_mb, max_heap_mb=plan.worker_max_heap_mb,
+        **module_compiler_options(plan),
     )
 
 
 def test_compilation_configuration(world):
+    native = _native_configuration(world)
+    if native:
+        return native
     return capture_compilation_configuration(
         target_java_home=world.target_java_home, modules=world.modules,
         target_module=world.module_root, split_tests=True,
@@ -39,8 +106,11 @@ def test_compilation_configuration(world):
         method_parameters=world.method_parameters,
         processor_entries=world.processor_entries, processor_names=world.processor_names,
         processor_options=world.processor_options, java_agents=world.java_agents,
+        generated_source_directory=world.generated_source_directory,
+        processor_source_roots=world.processor_source_roots,
         extra_jvm_arguments=world.extra_worker_jvm_arguments,
         min_heap_mb=world.worker_min_heap_mb, max_heap_mb=world.worker_max_heap_mb,
+        **module_compiler_options(world),
     )
 
 
@@ -59,7 +129,7 @@ def capture_compilation_configuration(*, target_java_home, modules=(), target_mo
     }
     if modules:
         options.update(
-            modules={module_name(m["module_root"]): m for m in compilation_modules(modules)},
+            modules={module_name(m["module_root"], m.get("source_set", "")): m for m in compilation_modules(modules)},
             target_module=target_module, split_tests=split_tests,
         )
     # Use this exact JSON for identity AND compiler construction. No second
@@ -85,20 +155,43 @@ def capture_compilation_configuration(*, target_java_home, modules=(), target_mo
     return {"options": options, "binary_inputs": binary_inputs}
 
 
-def open_compile_session(configuration, *, store, project_root, module_root,
-                         candidate, worker_java, resource_modules=()):
-    """Bind the saved compiler arguments to the selected Worker and workspace."""
+def compile_session_identity(configuration, *, candidate, worker_java, build_java_home=None):
+    """The same saved constructor inputs identify live and persisted compilers."""
+    if configuration.get("gradle_native") or configuration.get("maven_native"):
+        return {**configuration, "build_java_home": str(build_java_home)}
     options = dict(configuration["options"])
     options["extra_jvm_arguments"] = [
         *options["extra_jvm_arguments"],
         *lombok_worker_jvm_arguments(worker_java.major, lombok_enabled=bool(options["java_agents"])),
     ]
-    workspace = store.claim(
-        project_root=project_root, module_root=module_root,
-        identity={"worker": candidate.root.name, "worker_java_home": str(worker_java.home),
-                  "options": options, "binary_inputs": configuration["binary_inputs"]},
-    )
-    arguments = dict(options)
+    return {"worker": candidate.root.name, "worker_java_home": str(worker_java.home),
+            "options": options, "binary_inputs": configuration["binary_inputs"]}
+
+
+def reuse_compile_session(workspace, compiler, configuration, *, candidate, worker_java,
+                          resource_modules=(), build_java_home=None):
+    """Preparation may change resources without changing the JavaBuilder project."""
+    if workspace is None or compiler is None or not compiler.ready or isinstance(compiler, NativeCompileSession):
+        return False
+    if workspace.identity != compile_session_identity(configuration, candidate=candidate,
+            worker_java=worker_java, build_java_home=build_java_home):
+        return False
+    if isinstance(compiler, ModuleCompileSession):
+        compiler.refresh_runtime_inputs(resource_modules)
+    logger.info("jdt.workspace.live_reused workspace=%r", str(workspace.root))
+    return True
+
+
+def open_compile_session(configuration, *, store, project_root, module_root,
+                         candidate, worker_java, resource_modules=(), build_java_home=None):
+    """Bind the saved compiler arguments to the selected Worker and workspace."""
+    identity = compile_session_identity(configuration, candidate=candidate,
+                                       worker_java=worker_java, build_java_home=build_java_home)
+    workspace = store.claim(project_root=project_root, module_root=module_root, identity=identity)
+    if configuration.get("gradle_native") or configuration.get("maven_native"):
+        factory = MavenNativeSession if configuration.get("maven_native") else GradleNativeSession
+        return workspace, factory(workspace.root, configuration["modules"], module_root, build_java_home)
+    arguments = dict(identity["options"])
     for key in ("source_roots", "classpath_entries", "test_source_roots", "test_classpath_entries", "processor_entries"):
         arguments[key] = tuple(Path(p) for p in arguments[key])
     factory = PersistentJdtCompileSession
@@ -107,6 +200,8 @@ def open_compile_session(configuration, *, store, project_root, module_root,
         arguments["modules"] = tuple(arguments["modules"].values())
         arguments["target_module"] = Path(arguments["target_module"])
         arguments["runtime_resources"] = module_resources(resource_modules)
+        arguments["runtime_output_aliases"] = {alias: module["output_directory"]
+            for module in resource_modules for alias in module.get("artifact_aliases", ())}
     try:
         compiler = factory(root=workspace.root, candidate=candidate, worker_java_home=worker_java.home,
                            preserve_root_on_close=True, **arguments)
@@ -116,8 +211,11 @@ def open_compile_session(configuration, *, store, project_root, module_root,
     return workspace, compiler
 
 
-def initialize_compile_session(compiler, *, reuse_workspace):
+def initialize_compile_session(compiler, *, reuse_workspace, run_operation=None, probe_refreshed=False):
     """Cold FULL, or reopen then synchronize only edits; return the actual build."""
+    if isinstance(compiler, NativeCompileSession):
+        return compiler.start(reuse_workspace=reuse_workspace, run_operation=run_operation,
+                              probe_refreshed=probe_refreshed)
     result = compiler.start(reuse_workspace=True, build_on_reuse=False) if reuse_workspace else compiler.start()
     if reuse_workspace:
         changed = compiler.workspace_source_changes()

@@ -19,6 +19,9 @@ class RetainedTestRun:
     logs: tuple
     discoveries: tuple = ()
     comparison: dict | None = None
+    baseline: object = None
+    head: str | None = None
+    started_at: float = 0
 
     @classmethod
     def capture(cls, attempt):
@@ -26,9 +29,11 @@ class RetainedTestRun:
             "project_path", "build_system", "java_home", "build_java_home",
             "maven_home", "maven_settings", "bootstrap_timeout_seconds",
         )}
+        options["test_task"] = getattr(attempt, "test_task", "")
         options["timeout_seconds"] = attempt.timeout_seconds
         return cls(deepcopy(attempt.summary()), deepcopy(attempt.snapshot()),
-                   options, tuple(attempt.output_logs), tuple(attempt.discovered_tests), deepcopy(attempt.comparison))
+                   options, tuple(attempt.output_logs), tuple(attempt.discovered_tests), deepcopy(attempt.comparison),
+                   attempt.baseline, attempt.head, attempt.started_at)
 
     def result(self, offset=0, limit=100):
         return {**deepcopy(self.detail), **read_test_output(self.logs, completed=True),

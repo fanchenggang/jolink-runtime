@@ -101,7 +101,7 @@ def parse_runtime_action(arguments: dict[str, Any]) -> RuntimeAction:
     if action.action == "test" and "build_system" in arguments:
         action.build_system = arguments.get("build_system")
     if action.action == "test":
-        for name in ("build_java_home", "maven_home", "maven_settings"):
+        for name in ("build_java_home", "maven_home", "maven_settings", "test_task"):
             if name in arguments:
                 setattr(action, name, arguments[name])
     if "test_run_id" in arguments:
@@ -300,6 +300,7 @@ _APPLICATION_OPERATIONS = {
     },
     "java_fast_test": {"run": "test", "cancel": "cancel_test", "result": "test_result",
                        "run_grouped": "run_grouped", "compare": "compare", "comparison_record": "comparison_record",
+                       "affected": "affected", "verification_report": "verification_report",
                        "history": "history", "rerun_failed": "rerun_failed", "discover": "discover"},
 }
 
@@ -346,7 +347,7 @@ class Dispatcher:
     ) -> dict[str, Any]:
         """Dispatch a migrated tool call and return its parsed JSON object."""
         args = dict(arguments or {})
-        if tool_name == "java_fast_test" and ("test_file" in args or args.get("action") in {"history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record"}
+        if tool_name == "java_fast_test" and ("test_file" in args or args.get("action") in {"affected", "verification_report", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record"}
                 or args.get("action") == "result" and ("offset" in args or "limit" in args)):
             from ..launch.test_operations import dispatch_test_operation
             return dispatch_test_operation(self.sessions.get_runtime(session_key)._fast_tests, args)

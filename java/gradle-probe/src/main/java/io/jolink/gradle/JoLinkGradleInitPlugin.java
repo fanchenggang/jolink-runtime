@@ -1,6 +1,8 @@
 package io.jolink.gradle;
 
 import java.io.File;
+import io.jolink.compiler.ErrorPronePatching;
+import io.jolink.compiler.JavaSourceLookup;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -37,20 +39,29 @@ import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions;
 import org.gradle.api.tasks.testing.testng.TestNGOptions;
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier;
 import org.gradle.api.artifacts.result.ResolvedComponentResult;
-import org.gradle.jvm.toolchain.JavaCompiler;
-import org.gradle.jvm.toolchain.JavaLauncher;
 
 /** Private init-plugin spike that exports facts from evaluated Gradle tasks. */
 public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
     private static final String SCHEMA = "jolink.gradle-build-world-probe.v1";
-    private static final String VERSION = "0.1.0-modules2";
-    private final Map<String, Map<String, String>> baselineEnvironments =
-            new LinkedHashMap<>();
+    private static final String VERSION = "0.1.0-modules28-fork1";
+    private Map<String, String> invocationProperties;
+    private final JavaCompileActions compileActions = new JavaCompileActions();
     private String requestId;
     private String probeSha256;
     private String exportTaskName;
     private String exportScope;
-    private Set<File> scriptInputs;
+    private GradleConfigurationInputs.ObservedInputs scriptInputs;
+    private Project target;
+    private TestSelection selection;
+    private GradleModuleGraph graph;
+    private boolean reportPhases;
+
+    // Only fixed labels go to the captured Gradle log. Flush at transitions
+    // so the caller can still see the last stage when the build is stopped.
+    private void phase(String name) {
+        if (reportPhases)
+            System.out.println("jolink.phase " + requestId + " " + System.currentTimeMillis() + " " + name);
+    }
 
     private static final class BoundaryException extends RuntimeException {
         final String code;
@@ -63,6 +74,9 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
 
     @Override
     public void apply(final Gradle gradle) {
+        // In older single-use daemons CLI -D flags are already on the
+        // StartParameter, but not necessarily on the JVM during init.
+        invocationProperties = gradle.getStartParameter().getSystemPropertiesArgs();
         requestId = requiredIdentity("jolink.gradle.requestId", 8, 128);
         probeSha256 = requiredIdentity("jolink.gradle.probeSha256", 64, 64);
         if (!probeSha256.matches("[0-9a-f]{64}")) {
@@ -70,35 +84,77 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         }
         exportTaskName = "jolinkExportBuildWorld_"
                 + probeSha256.substring(0, 12);
-        exportScope = System.getProperty("jolink.gradle.scope", "test");
+        exportScope = property("jolink.gradle.scope", "test");
         if (!exportScope.equals("test") && !exportScope.equals("runtime")) {
             throw new GradleException(
                     "GRADLE_PROBE_SCOPE_INVALID: " + exportScope);
         }
-        scriptInputs = GradleConfigurationInputs.observeScripts(gradle, outputPath());
+        boolean nativeCompilation = Boolean.parseBoolean(property("jolink.gradle.nativeCompile", "false"));
+        // Gradle also applies init scripts to buildSrc and included builds.
+        reportPhases = gradle.getParent() == null;
+        phase("settings");
+        gradle.settingsEvaluated(settings -> phase("projects_loading"));
+        gradle.projectsLoaded(build -> phase("configuration"));
+        gradle.getTaskGraph().whenReady(ready -> phase(nativeCompilation ? "native_tasks" : "preparation_tasks"));
+        // Native compilation shares task setup, but does not collect another
+        // Build World or hash build-logic inputs solely for an unused export.
+        if (!nativeCompilation) scriptInputs = GradleConfigurationInputs.observeScripts(gradle, outputPath());
+        else observeDeferredInputs(gradle);
         gradle.beforeProject(new Action<Project>() {
             @Override
             public void execute(final Project project) {
+                // Register before project configuration: project doFirst actions run
+                // before this check, immediately before javac. This also covers Java
+                // compilation pulled into the Probe by a resource/generator dependency.
+                project.getTasks().withType(JavaCompile.class).configureEach(task ->
+                        task.doFirst(new JavaCompileActions.CheckPatching(outputPath().getParent())));
                 if (project.getParent() == null) registerExportTask(project);
                 project.getPluginManager().withPlugin(
                         "java",
                         ignored -> configureProject(project));
             }
         });
-        gradle.projectsEvaluated(build -> GradleConfigurationInputs.capture(build, outputPath()));
+        gradle.projectsEvaluated(build -> {
+            phase("task_graph");
+            if (!nativeCompilation) GradleConfigurationInputs.capture(build, outputPath(), scriptInputs);
+        });
+    }
+
+    // Native execution is the first point where Gradle permits a provider
+    // mapped from another task's content to be read (also for UP-TO-DATE).
+    private void observeDeferredInputs(Gradle gradle) {
+        Map<String, Path> outputs = new LinkedHashMap<>();
+        for (int i = 0; ; i++) {
+            String task = property("jolink.gradle.deferred." + i, null);
+            if (task == null) break;
+            outputs.put(task, outputPath().resolveSibling("producer-" + i + ".json"));
+        }
+        if (outputs.isEmpty()) return;
+        gradle.getTaskGraph().afterTask(task -> {
+            Path file = outputs.get(CompositeProjects.buildPath(task.getProject()) + task.getPath());
+            if (file == null || task.getState().getFailure() != null) return;
+            Map<String, Object> facts = new LinkedHashMap<>();
+            DeclaredOutputs.Inputs inputs = new DeclaredOutputs.Inputs();
+            inputs.read(task.getInputs().getFiles());
+            inputs.exportTo(facts);
+            try { writePrivate(file, json(facts)); }
+            catch (IOException e) { throw new GradleException("Cannot record Gradle producer inputs", e); }
+        });
     }
 
     private void configureProject(final Project project) {
         if (exportScope.equals("test")) {
-            project.getTasks().withType(Test.class).all(task ->
-                    baselineEnvironments.put(
-                            task.getPath(), stringify(task.getEnvironment())));
+            // Observe a task when Gradle realizes it. Eagerly realizing every
+            // Test task changes when the project's own configuration closures run.
+            project.getTasks().withType(Test.class).configureEach(task ->
+                    task.getExtensions().getExtraProperties().set(
+                            exportTaskName + ".environment", stringify(task.getEnvironment())));
         }
         registerSlowCompileGate(project);
     }
 
     private void registerSlowCompileGate(final Project project) {
-        long slowMillis = Long.parseLong(System.getProperty(
+        long slowMillis = Long.parseLong(property(
                 "jolink.gradle.slowCompileMillis", "0"));
         if (slowMillis <= 0) {
             return;
@@ -138,15 +194,37 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         task.setDescription("Export a private task-native Java Build World.");
         // Resolve dependencies while Gradle builds this task's graph (under
         // project locking), not from the global projectsEvaluated listener.
-        task.dependsOn((java.util.concurrent.Callable<List<Task>>) () -> {
-            Project target = selectTarget(project);
-            GradleModuleGraph graph = new GradleModuleGraph(target, exportScope.equals("test"));
-            List<Task> resources = new ArrayList<>();
+        task.dependsOn((java.util.concurrent.Callable<List<Object>>) () -> {
+            if (graph == null) {
+                phase("target_selection");
+                Map.Entry<Project, List<SourceSet>> match = selectTarget(project);
+                target = match.getKey();
+                selection = exportScope.equals("test") ? selectTests(target, match.getValue()) : null;
+                phase("dependency_resolution");
+                graph = new GradleModuleGraph(target, entrySet(target, match.getValue()), selection);
+                phase("producer_selection");
+            }
+            List<Object> resources = new ArrayList<>();
             for (Project module : graph.projects.values()) {
-                SourceSetContainer sets = module.getExtensions().getByType(SourceSetContainer.class);
-                resources.add(module.getTasks().getByName(sets.getByName("main").getProcessResourcesTaskName()));
-                if (module.equals(target) && exportScope.equals("test"))
-                    resources.add(module.getTasks().getByName(sets.getByName("test").getProcessResourcesTaskName()));
+                CompositeProjects.read(module, () -> {
+                    for (SourceSet s : graph.scopes.get(module)) {
+                        Task copy = module.getTasks().getByName(s.getProcessResourcesTaskName());
+                        Task compile = module.getTasks().getByName(s.getCompileJavaTaskName());
+                        if (compile instanceof JavaCompile) {
+                            for (Task producer : JavaCompileActions.sourceProducers((JavaCompile) compile)) {
+                                // A generator can write resources too. Prepare it
+                                // before Copy and the model snapshot, but preserve
+                                // resource -> generator dependencies already in
+                                // the native graph (e.g. a filtered schema input).
+                                resources.add(CompositeProjects.taskReference(project, producer));
+                                if (!JavaCompileActions.dependsOn(producer, copy, new LinkedHashSet<>()))
+                                    copy.dependsOn(CompositeProjects.taskReference(module, producer));
+                            }
+                        }
+                        resources.add(CompositeProjects.taskReference(project, copy));
+                    }
+                    return null;
+                });
             }
             return resources;
         });
@@ -154,6 +232,7 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
     }
 
     private void export(Project project) {
+        phase("model_export");
         Path output = outputPath();
         Path started = output.resolveSibling(output.getFileName() + ".started");
         try {
@@ -162,6 +241,7 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
             restrict(started);
             try {
                 writePrivate(output, render(project));
+                phase("model_exported");
             } catch (BoundaryException boundary) {
                 Map<String, Object> failure = new LinkedHashMap<>();
                 failure.put("ok", false);
@@ -180,8 +260,8 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         }
     }
 
-    private static Path outputPath() {
-        String rawOutput = System.getProperty("jolink.gradle.output");
+    private Path outputPath() {
+        String rawOutput = property("jolink.gradle.output", null);
         if (rawOutput == null || rawOutput.trim().isEmpty()) {
             throw new IllegalArgumentException("Missing jolink.gradle.output.");
         }
@@ -209,62 +289,100 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         restrict(output);
     }
 
-    private String render(Project project) throws Exception {
-        project = selectTarget(project.getRootProject());
-        GradleModuleGraph graph = new GradleModuleGraph(project, exportScope.equals("test"));
-        Map<String, Object> result = exportScope.equals("test")
-                ? renderTest(project, project.getExtensions().getByType(SourceSetContainer.class))
-                : renderRuntime(project, project.getExtensions().getByType(SourceSetContainer.class));
+    private String render(Project rootProject) throws Exception {
+        // Keep the selected topology, but read task values and generated files
+        // only after the preparation tasks have finished.
+        Project project = target;
+        Map<String, Object> result = CompositeProjects.read(project, () -> exportScope.equals("test")
+                ? renderTest(project, project.getExtensions().getByType(SourceSetContainer.class), graph, selection)
+                : renderRuntime(project, project.getExtensions().getByType(SourceSetContainer.class), graph));
+        result.put("rootDirectory", canonical(rootProject.getRootDir()));
+        if (result.containsKey("runtimeLaunch"))
+            graph.runtimeArtifacts((Collection<String>) ((Map<String, Object>) result.get("runtimeLaunch")).get("classpath"));
         List<Map<String, Object>> modules = new ArrayList<>();
         for (Project module : graph.projects.values()) {
-            SourceSetContainer sets = module.getExtensions().getByType(SourceSetContainer.class);
-            SourceSet main = sets.getByName("main");
-            Map<String, Object> facts = commonModel(module);
-            facts.put("main", sourceSet(module, main));
-            facts.put("compileJava", compileTask((JavaCompile) module.getTasks().getByName(main.getCompileJavaTaskName())));
-            if (module.equals(project) && exportScope.equals("test")) {
-                facts.put("test", result.get("test"));
-                facts.put("compileTestJava", result.get("compileTestJava"));
-            }
-            modules.add(facts);
+            modules.add(CompositeProjects.read(module, () -> {
+                SourceSetContainer sets = module.getExtensions().getByType(SourceSetContainer.class);
+                SourceSet main = sets.getByName("main");
+                // An auxiliary-only project dependency must not resolve or compile
+                // an unrelated main SourceSet. Launch uses the entry point's own set.
+                SourceSet primary = module.equals(project) ? graph.entry :
+                        graph.scopes.get(module).contains(main) ? main : graph.scopes.get(module).iterator().next();
+                Map<String, Object> facts = commonModel(module);
+                facts.put("buildPath", CompositeProjects.buildPath(module));
+                facts.put("main", module.equals(project) ? result.get("main") : sourceSet(module, primary));
+                DeclaredOutputs.describeArchive(graph.selectedJars.get(primary), (Map<String,Object>)facts.get("main"));
+                facts.put("compileJava", module.equals(project) ? result.get("compileJava")
+                        : compileTask((JavaCompile) module.getTasks().getByName(primary.getCompileJavaTaskName()), graph));
+                if (module.equals(project) && exportScope.equals("test")) {
+                    facts.put("test", result.get("test"));
+                    facts.put("compileTestJava", result.get("compileTestJava"));
+                    DeclaredOutputs.describeArchive(graph.selectedJars.get(selection.sources), (Map<String,Object>)facts.get("test"));
+                }
+                Map<String, Object> variants = new LinkedHashMap<>();
+                for (SourceSet s : graph.scopes.get(module)) {
+                    if (s == primary || (selection != null && module.equals(project) && s == selection.sources)) continue;
+                    Map<String, Object> variant = sourceSet(module, s);
+                    variant.put("compileTask", compileTask((JavaCompile) module.getTasks().getByName(s.getCompileJavaTaskName()), graph));
+                    DeclaredOutputs.describeArchive(graph.selectedJars.get(s), variant);
+                    variants.put(s.getName(), variant);
+                }
+                if (!variants.isEmpty()) facts.put("selectedVariants", variants);
+                return facts;
+            }));
         }
         result.put("modules", modules);
         result.put("projectArtifacts", graph.artifacts);
-        result.putAll(GradleConfigurationInputs.collect(project.getRootProject(), outputPath(), scriptInputs));
+        result.put("compositeCompilation", !graph.includedRoots.isEmpty());
+        result.putAll(GradleConfigurationInputs.collect(rootProject.getRootProject(), outputPath(), scriptInputs));
         return json(result) + "\n";
     }
 
-    private Project selectTarget(Project root) throws IOException {
-        String main = System.getProperty("jolink.gradle.mainClass", "");
-        String tests = System.getProperty("jolink.gradle.testClasses", "");
-        String directory = System.getProperty("jolink.gradle.targetDirectory", "");
-        List<Project> matches = new ArrayList<>();
-        for (Project project : root.getAllprojects()) {
-            SourceSetContainer sets = project.getExtensions().findByType(SourceSetContainer.class);
-            if (sets == null || sets.findByName("main") == null) continue;
-            if (!main.isEmpty() || !tests.isEmpty()) {
-                SourceSet sources = sets.findByName(main.isEmpty() ? "test" : "main");
-                if (sources == null) continue;
-                boolean match = true;
-                for (String name : (main.isEmpty() ? tests : main).split(",")) {
-                    String file = name.split("#", 2)[0].split("\\$", 2)[0].replace('.', '/') + ".java";
-                    boolean found = false;
-                    for (File source : sources.getJava().getSrcDirs()) found |= new File(source, file).isFile();
-                    match &= found;
-                }
-                if (!match) continue;
-            } else if (!directory.isEmpty() && !canonical(project.getProjectDir()).equals(directory)) continue;
-            matches.add(project);
-        }
+    private SourceSet entrySet(Project project, List<SourceSet> matches) {
+        SourceSet main = project.getExtensions().getByType(SourceSetContainer.class).getByName("main");
+        if (exportScope.equals("test") || matches.contains(main)) return main;
         if (matches.size() == 1) return matches.get(0);
+        throw boundary("GRADLE_TARGET_PROJECT_UNRESOLVED", "Select a main class belonging to one Java SourceSet.");
+    }
+
+    private Map.Entry<Project, List<SourceSet>> selectTarget(Project root) throws IOException {
+        String main = property("jolink.gradle.mainClass", "");
+        String selectors = main.isEmpty() ? property("jolink.gradle.testClasses", "") : main;
+        JavaSourceLookup lookup = new JavaSourceLookup(selectors, true, main.isEmpty());
+        Map<Project, List<SourceSet>> matches = matchingProjects(root.getAllprojects(), lookup, selectors.isEmpty());
+        if (matches.isEmpty())
+            matches = matchingProjects(CompositeProjects.includedProjects(root), lookup, selectors.isEmpty());
+        if (matches.size() == 1) return matches.entrySet().iterator().next();
         throw boundary("GRADLE_TARGET_PROJECT_UNRESOLVED",
                 "Select a main class or test classes belonging to one Java subproject.");
     }
 
+    private Map<Project, List<SourceSet>> matchingProjects(Collection<Project> projects,
+            JavaSourceLookup lookup, boolean directoryOnly) throws IOException {
+        String directory = property("jolink.gradle.targetDirectory", "");
+        Map<Project, List<SourceSet>> matches = new LinkedHashMap<>();
+        for (boolean search : new boolean[]{false, true}) {
+            for (Project project : projects) {
+                SourceSetContainer sets = project.getExtensions().findByType(SourceSetContainer.class);
+                if (sets == null || sets.findByName("main") == null) continue;
+                if (directoryOnly && !directory.isEmpty() && !canonical(project.getProjectDir()).equals(directory)) continue;
+                for (SourceSet source : sets) {
+                    if (exportScope.equals("test") && source.getName().equals("main")) continue;
+                    if (lookup.matches(languageRoots(source), search, () -> {
+                        JavaCompile task = (JavaCompile) project.getTasks().getByName(source.getCompileJavaTaskName());
+                        return task.getOptions().getEncoding();
+                    })) matches.computeIfAbsent(project, key -> new ArrayList<>()).add(source);
+                }
+            }
+            if (directoryOnly || !matches.isEmpty()) break;
+        }
+        return matches;
+    }
+
     private Map<String, Object> renderRuntime(
-            Project project, SourceSetContainer sourceSets) throws Exception {
+            Project project, SourceSetContainer sourceSets, GradleModuleGraph graph) throws Exception {
         validateRuntimeBoundaries(project, sourceSets);
-        SourceSet main = sourceSets.getByName(SourceSet.MAIN_SOURCE_SET_NAME);
+        SourceSet main = graph.entry;
         Task rawCompileJava = project.getTasks()
                 .getByName(main.getCompileJavaTaskName());
         if (!(rawCompileJava instanceof JavaCompile)) {
@@ -275,17 +393,19 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         JavaCompile compileJava = (JavaCompile) rawCompileJava;
         Map<String, Object> root = commonModel(project);
         root.put("main", sourceSet(project, main));
-        root.put("compileJava", compileTask(compileJava));
-        root.put("runtimeExecution", runtimeExecution(
-                project, main, compileJava));
+        root.put("compileJava", compileTask(compileJava, graph));
+        Map<String, Object> launch = ModuleConfiguration.runtime(compileJava, graph);
+        if (launch != null) {
+            root.put("runtimeLaunch", launch);
+            ((Map<String, Object>) root.get("main")).put("runtimeClasspath", launch.get("classpath"));
+        }
         return root;
     }
 
     private Map<String, Object> renderTest(
-            Project project, SourceSetContainer sourceSets) throws Exception {
-        validateTestBoundaries(project, sourceSets);
+            Project project, SourceSetContainer sourceSets, GradleModuleGraph graph, TestSelection selection) throws Exception {
         SourceSet main = sourceSets.getByName(SourceSet.MAIN_SOURCE_SET_NAME);
-        SourceSet test = sourceSets.getByName(SourceSet.TEST_SOURCE_SET_NAME);
+        SourceSet test = selection.sources;
         Task rawCompileJava = project.getTasks()
                 .getByName(main.getCompileJavaTaskName());
         Task rawCompileTestJava = project.getTasks()
@@ -298,14 +418,14 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         }
         JavaCompile compileJava = (JavaCompile) rawCompileJava;
         JavaCompile compileTestJava = (JavaCompile) rawCompileTestJava;
-        Test testTask = (Test) project.getTasks().getByName("test");
 
         Map<String, Object> root = commonModel(project);
         root.put("main", sourceSet(project, main));
         root.put("test", sourceSet(project, test));
-        root.put("compileJava", compileTask(compileJava));
-        root.put("compileTestJava", compileTask(compileTestJava));
-        root.put("testRuntime", testTask(testTask));
+        root.put("compileJava", compileTask(compileJava, graph));
+        root.put("compileTestJava", compileTask(compileTestJava, graph));
+        root.put("testRuntime", testTask(selection.task, test));
+        root.put("requestedTestTask", property("jolink.gradle.testTask", ""));
         return root;
     }
 
@@ -346,70 +466,27 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         }
     }
 
-    private static void validateTestBoundaries(
-            Project project, SourceSetContainer sourceSets) {
-        Set<String> sourceSetNames = new LinkedHashSet<>();
-        for (SourceSet sourceSet : sourceSets) {
-            sourceSetNames.add(sourceSet.getName());
-        }
-        Set<String> expectedSourceSets = new LinkedHashSet<>(
-                Arrays.asList("main", "test"));
-        if (!sourceSetNames.equals(expectedSourceSets)) {
-            throw boundary(
-                    "GRADLE_SOURCE_SET_UNSUPPORTED",
-                    "G1.1 requires exactly main and test SourceSets.");
-        }
-        // This export models the default test task. Other Test tasks (retry,
-        // integration tests, etc.) do not change that task's configuration.
-        if (!(project.getTasks().findByName("test") instanceof Test)) {
-            throw boundary(
-                    "GRADLE_TEST_TASK_UNSUPPORTED",
-                    "Fast Test requires a default test Test task.");
+    private TestSelection selectTests(Project project, List<SourceSet> matches) throws IOException {
+        try {
+            return TestSelection.select(project, property("jolink.gradle.testTask", ""), matches);
+        } catch (TestSelection.Failure failure) {
+            // Selection also runs while constructing the task graph, before doLast.
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("ok", false);
+            result.put("errorCode", failure.code);
+            result.put("message", failure.getMessage());
+            result.put("test_task_candidates", failure.candidates);
+            Files.createDirectories(outputPath().getParent());
+            writePrivate(outputPath(), json(result));
+            throw failure;
         }
     }
 
-    private Map<String, Object> runtimeExecution(
-            Project project,
-            SourceSet main,
-            JavaCompile compileJava) throws IOException {
-        Map<String, Object> result = new LinkedHashMap<>();
-        Task classes = project.getTasks().getByName(main.getClassesTaskName());
-        Task processResources = project.getTasks().getByName(
-                main.getProcessResourcesTaskName());
-        List<String> executed = new ArrayList<>();
-        for (Task task : project.getGradle().getTaskGraph().getAllTasks()) {
-            if (task.getProject().equals(project)) {
-                executed.add(task.getPath());
-            }
-        }
-        Collections.sort(executed);
-        result.put("executedTaskPaths", executed);
-        result.put("compileJavaTaskPath", compileJava.getPath());
-        result.put("processResourcesTaskPath", processResources.getPath());
-        result.put("classesTaskPath", classes.getPath());
-        result.put("exportTaskPath", project.getRootProject().getTasks()
-                .getByName(exportTaskName).getPath());
-        result.put("compileJavaActionCount", compileJava.getActions().size());
-        result.put("processResourcesActionCount",
-                processResources.getActions().size());
-        result.put("classesActionCount", classes.getActions().size());
-        Path classOutput = compileJava.getDestinationDirectory()
-                .get().getAsFile().toPath().toAbsolutePath().normalize();
-        List<String> overlapping = new ArrayList<>();
-        for (Task task : project.getTasks()) {
-            for (File output : task.getOutputs().getFiles().getFiles()) {
-                Path candidate = output.toPath().toAbsolutePath().normalize();
-                if (candidate.equals(classOutput)
-                        || candidate.startsWith(classOutput)
-                        || classOutput.startsWith(candidate)) {
-                    overlapping.add(task.getPath());
-                    break;
-                }
-            }
-        }
-        Collections.sort(overlapping);
-        result.put("classOutputOverlappingTaskPaths", overlapping);
-        return result;
+    private static Set<File> languageRoots(SourceSet source) {
+        Set<File> roots = new LinkedHashSet<>(source.getAllSource().getSrcDirs());
+        roots.removeAll(source.getResources().getSrcDirs());
+        roots.addAll(source.getJava().getSrcDirs());
+        return roots;
     }
 
     private static Map<String, Object> sourceSet(Project project, SourceSet sourceSet)
@@ -431,6 +508,9 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
                 sourceSet.getResources().getExcludes()));
         result.put("classesDirectories", orderedFiles(
                 sourceSet.getOutput().getClassesDirs().getFiles()));
+        result.put("languageRoots", orderedFiles(languageRoots(sourceSet)));
+        result.put("classesTask", project.getTasks().getByName(sourceSet.getClassesTaskName()).getPath());
+        DeclaredOutputs.describe(project, sourceSet, result);
         result.put("resourcesDirectory", nullableFile(
                 sourceSet.getOutput().getResourcesDir()));
         result.put("compileClasspath", orderedFiles(
@@ -440,51 +520,51 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         return result;
     }
 
-    private static Map<String, Object> compileTask(JavaCompile task)
+    private Map<String, Object> compileTask(JavaCompile task, GradleModuleGraph graph)
             throws Exception {
         Map<String, Object> result = new LinkedHashMap<>();
+        compileActions.describe(task, result);
+        if (ErrorPronePatching.inPlace((List<String>) result.get("compilerArgsPrivate")))
+            throw boundary("ERROR_PRONE_IN_PLACE", ErrorPronePatching.MESSAGE);
         result.put("taskPath", task.getPath());
+        result.put("projectDirectory", canonical(task.getProject().getProjectDir()));
         result.put("sourceCompatibility", task.getSourceCompatibility());
         result.put("targetCompatibility", task.getTargetCompatibility());
         result.put("sourceFiles", orderedFiles(task.getSource().getFiles()));
+        result.put("sourceIncludes", sorted(task.getIncludes()));
+        result.put("sourceExcludes", sorted(task.getExcludes()));
+        result.put("sourcePath", task.getOptions().getSourcepath() == null
+                ? null : orderedFiles(task.getOptions().getSourcepath().getFiles()));
         result.put("classpath", orderedFiles(task.getClasspath().getFiles()));
-        result.put("destinationDirectory", canonical(
-                task.getDestinationDirectory().get().getAsFile()));
+        result.put("jpms", ModuleConfiguration.compile(task, graph.projects.values()));
+        result.put("destinationDirectory", canonical(JavaTaskCompatibility.destination(task)));
         result.put("encoding", task.getOptions().getEncoding() == null
                 ? java.nio.charset.Charset.defaultCharset().name() : task.getOptions().getEncoding());
         result.put("debug", task.getOptions().isDebug());
         result.put("fork", task.getOptions().isFork());
         result.put("incremental", task.getOptions().isIncremental());
-        result.put("compilerArgumentProviderCount",
-                task.getOptions().getCompilerArgumentProviders().size());
-        List<String> compilerArgs = new ArrayList<>(task.getOptions().getCompilerArgs());
-        for (org.gradle.process.CommandLineArgumentProvider provider : task.getOptions().getCompilerArgumentProviders()) {
-            for (String argument : provider.asArguments()) compilerArgs.add(argument);
-        }
-        result.put("compilerArgumentProvidersUnmodeled", false);
-        result.put("compilerArgsPrivate", compilerArgs);
-        result.put("compilerArgsIdentity", identity(compilerArgs));
+        result.put("compilerArgsIdentity", identity(result.get("compilerArgsPrivate")));
         result.put("annotationProcessorPath", orderedFiles(
                 task.getOptions().getAnnotationProcessorPath() == null
                         ? Collections.<File>emptySet()
                         : task.getOptions().getAnnotationProcessorPath().getFiles()));
-        result.put("generatedSourceOutputDirectory", providerFile(
-                task.getOptions().getGeneratedSourceOutputDirectory()));
-        result.put("release", task.getOptions().getRelease().getOrNull());
-        JavaCompiler compiler = task.getJavaCompiler().getOrNull();
+        File generated = JavaTaskCompatibility.generated(task);
+        result.put("generatedSourceOutputDirectory", generated == null ? null : canonical(generated));
         File fallbackHome = task.getOptions().getForkOptions().getJavaHome();
         if (fallbackHome == null) fallbackHome = currentJavaHome();
-        result.put("compilerJavaHome", compiler == null ? canonical(fallbackHome) : canonical(
-                compiler.getMetadata().getInstallationPath().getAsFile()));
-        result.put("compilerJavaVersion", compiler == null ? Integer.parseInt(org.gradle.api.JavaVersion.current().getMajorVersion())
-                : compiler.getMetadata().getLanguageVersion().asInt());
+        JavaTaskCompatibility.compiler(task, fallbackHome, result);
         return result;
     }
 
-    private Map<String, Object> testTask(Test task) throws Exception {
+    private Map<String, Object> testTask(Test task, SourceSet test) throws Exception {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("taskPath", task.getPath());
         result.put("framework", framework(task));
+        Object compileTest = task.getProject().getTasks().findByName(test.getCompileJavaTaskName());
+        boolean modularTests = false;
+        if (compileTest instanceof JavaCompile && JavaTaskCompatibility.since("6.4") && task.getModularity().getInferModulePath().get())
+            for (File source : ((JavaCompile) compileTest).getSource()) if (source.getName().equals("module-info.java")) modularTests = true;
+        result.put("useModulePath", modularTests);
         result.put("testClassesDirectories", orderedFiles(
                 task.getTestClassesDirs().getFiles()));
         Set<File> runtimeFiles = new LinkedHashSet<>(task.getClasspath().getFiles());
@@ -493,7 +573,6 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
             // The standalone Runner needs the companion of the resolved engine.
             String engineVersion = null;
             boolean launcherPresent = false;
-            SourceSet test = task.getProject().getExtensions().getByType(SourceSetContainer.class).getByName("test");
             for (ResolvedComponentResult component : task.getProject().getConfigurations()
                     .getByName(test.getRuntimeClasspathConfigurationName()).getIncoming().getResolutionResult().getAllComponents()) {
                 if (!(component.getId() instanceof ModuleComponentIdentifier)) continue;
@@ -516,30 +595,27 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         result.put("failFast", task.getFailFast());
         result.put("dryRun", dryRun(task));
         result.put("scanForTestClasses", task.isScanForTestClasses());
-        JavaLauncher launcher = task.getJavaLauncher().getOrNull();
         File executable = task.getExecutable() == null
                 ? new File(currentJavaHome(), "bin/" + (File.separatorChar == '\\' ? "java.exe" : "java"))
                 : new File(task.getExecutable());
-        result.put("javaHome", launcher == null ? canonical(currentJavaHome()) : canonical(
-                launcher.getMetadata().getInstallationPath().getAsFile()));
-        result.put("javaExecutable", launcher == null ? canonical(executable) : canonical(
-                launcher.getExecutablePath().getAsFile()));
-        result.put("javaVersion", launcher == null ? Integer.parseInt(org.gradle.api.JavaVersion.current().getMajorVersion())
-                : launcher.getMetadata().getLanguageVersion().asInt());
-        result.put("javaSelectionSource", launcher == null ? "gradle_default_executable" : "resolved_java_launcher");
+        JavaTaskCompatibility.launcher(task, currentJavaHome(), executable, result);
         result.put("minHeapSize", task.getMinHeapSize());
         result.put("maxHeapSize", task.getMaxHeapSize());
         result.put("jvmArgumentProviderCount",
                 task.getJvmArgumentProviders().size());
-        result.put("jvmArgumentProvidersUnmodeled",
-                !task.getJvmArgumentProviders().isEmpty());
+        result.put("jvmArgumentProvidersUnmodeled", false);
         result.put("bootstrapClasspath", orderedFiles(
                 task.getBootstrapClasspath().getFiles()));
         result.put("maxParallelForks", task.getMaxParallelForks());
         result.put("forkEvery", task.getForkEvery());
         List<String> jvmArgs = new ArrayList<>(task.getJvmArgs());
+        for (org.gradle.process.CommandLineArgumentProvider provider : task.getJvmArgumentProviders())
+            for (String arg : provider.asArguments()) jvmArgs.add(arg);
         result.put("jvmArgsPrivate", jvmArgs);
         result.put("jvmArgsIdentity", identity(jvmArgs));
+        Map<String, Object> argumentInputs = new LinkedHashMap<>();
+        ArgumentProviderInputs.collect(task, task.getJvmArgumentProviders()).exportTo(argumentInputs);
+        result.put("argumentInputs", argumentInputs);
 
         Map<String, String> properties = stringify(task.getSystemProperties());
         result.put("systemPropertiesPrivate", properties);
@@ -547,7 +623,8 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         result.put("systemPropertiesIdentity", identity(properties));
 
         Map<String, String> environment = stringify(task.getEnvironment());
-        Map<String, String> baseline = baselineEnvironments.get(task.getPath());
+        Map<String, String> baseline = (Map<String, String>) task.getExtensions().getExtraProperties()
+                .get(exportTaskName + ".environment");
         if (baseline == null) {
             throw new IllegalStateException(
                     "Test task environment baseline was not captured.");
@@ -613,9 +690,14 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         return new BoundaryException(code, message);
     }
 
-    private static String requiredIdentity(
+    private String property(String name, String fallback) {
+        String value = invocationProperties.get(name);
+        return value != null ? value : System.getProperty(name, fallback);
+    }
+
+    private String requiredIdentity(
             String name, int minimum, int maximum) {
-        String value = System.getProperty(name);
+        String value = property(name, null);
         if (value == null || value.length() < minimum
                 || value.length() > maximum
                 || !value.matches("[A-Za-z0-9_.-]+")) {

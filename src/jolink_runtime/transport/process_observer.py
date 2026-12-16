@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 from ..core.diagnostic_logging import (
     configure_private_diagnostic_logging, diagnostic_log_level, redact_diagnostic_line,
@@ -16,6 +17,11 @@ from ..core.diagnostic_logging import (
 
 _MARKER = b"jolink.observer "
 _observed = False
+
+
+def trace_stage(stage):
+    if _observed:
+        _send({"stage": stage})
 
 
 def trace_operation(tool, action, run_id=None):
@@ -40,7 +46,12 @@ def serve_observed():
     from .stdio import serve
     _observed = True
     _send({"mcp_pid": os.getpid()})
+    import faulthandler
+    if not faulthandler.is_enabled():
+        faulthandler.enable()
+    trace_stage("initializing")
     serve()
+    trace_stage("closed")
     _send({"closed": True})
 
 
@@ -58,13 +69,17 @@ def observe_server():
 
 
 def _observe(child):
+    started = time.time()
+    clock = time.monotonic()
+    stage = "starting"
+    last_at = None
     tail = deque(maxlen=12)
     last = {}
     closed = False
     server_pid = child.pid
 
     def drain():
-        nonlocal last, closed, server_pid
+        nonlocal last, closed, server_pid, stage, last_at
         partial = False
         while chunk := child.stderr.readline(8192):
             if chunk.startswith(_MARKER) and not partial:
@@ -75,10 +90,14 @@ def _observe(child):
                 if isinstance(fields, dict) and fields.keys() == {"mcp_pid"} and isinstance(fields["mcp_pid"], int):
                     server_pid = fields["mcp_pid"]
                     continue
+                if isinstance(fields, dict) and fields.keys() == {"stage"}:
+                    stage = fields["stage"]
+                    continue
                 if isinstance(fields, dict) and fields.keys() == {"closed"}:
                     closed = fields["closed"] is True
                     continue
                 if isinstance(fields, dict) and {"tool", "action"} <= fields.keys():
+                    last_at = time.time()
                     last = fields
                     continue
             try:
@@ -115,6 +134,10 @@ def _observe(child):
         logging.getLogger(__name__).log(
             max(logging.ERROR, level),
             "mcp.process.exit %s", json.dumps({"mcp_pid": server_pid, "exit_code": code,
+                                              "started_at": started, "stage": stage,
+                                              "uptime_ms": round((time.monotonic() - clock) * 1000),
+                                              "last_operation_at": last_at,
+                                              "exit_code_hex": f"0x{code & 0xffffffff:08X}",
                                               "last_operation": last, "stderr_tail": list(tail)}),
         )
     return code if code >= 0 else 128 - code

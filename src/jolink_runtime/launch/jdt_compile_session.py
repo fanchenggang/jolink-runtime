@@ -30,6 +30,7 @@ from .build_world_identity import build_world_fingerprint
 from .java_source_layout import source_relative_path
 from .jdt_workspace_store import replace_workspace_file
 from .lombok_configuration import LombokConfigurationInputs
+from .processor_file_inputs import ProcessorFileInputs
 from .process_tree import ProcessTreeHandle, ProcessTreeTerminator
 from .product_assets import canonical_lf_bytes
 from .runtime_download import download_file
@@ -703,7 +704,7 @@ class JdtWorkerClient:
 class JdtCompileResult:
     compile_ok: bool
     actual_build_kind: str | None
-    compiled_source_count: int
+    compiled_source_count: int | None
     compiled_source_units: tuple[str, ...]
     changed_classes: tuple[str, ...]
     deleted_classes: tuple[str, ...]
@@ -763,10 +764,21 @@ class JdtBuildWorldPlan:
     processor_names: tuple[str, ...] = ()
     processor_options: dict[str, str | None] = field(default_factory=dict)
     preparation_inputs: tuple[Path, ...] = ()
+    preparation_named_outputs: tuple[Path, ...] = ()
+    preparation_generated_roots: tuple[Path, ...] = ()
     preparation_roots: tuple[Path, ...] = ()
     preparation_resource_sets: tuple[dict[str, Any], ...] = ()
     configuration_stamps: dict[str, str] | None = None
+    preparation_baseline: dict[str, Any] | None = None
     compilation_configuration: dict[str, Any] = field(default_factory=dict)
+    generated_source_directory: Path | None = None
+    processor_source_roots: tuple[Path, ...] | None = None
+    module_name: str | None = None
+    module_descriptor: Path | None = None
+    module_path: tuple[Path, ...] = ()
+    patch_module: str | None = None
+    add_reads: tuple[str, ...] = ()
+    add_exports: tuple[str, ...] = ()
 
     def is_fresh(self) -> bool:
         configuration_fresh = self.fingerprint == build_world_fingerprint(
@@ -875,7 +887,7 @@ def discover_target_system_entries(
 def select_target_system_home(
     preferred: Iterable[Path], target_level: int
 ) -> Path:
-    """Find an installed JDK matching the bytecode target, not the Runtime JDK."""
+    """Find a project target platform independently of the private Worker runtime."""
 
     if int(target_level) not in SUPPORTED_JAVA_LEVELS:
         raise JdtCompileError(
@@ -894,16 +906,24 @@ def select_target_system_home(
         "*/Contents/Home"
     ))
     candidates.extend(Path("/usr/lib/jvm").glob("*"))
-    if int(target_level) == 21:
-        from .worker_runtime import managed_worker_java_home
-
-        candidates.append(managed_worker_java_home())
     for environment in ("ProgramFiles", "ProgramFiles(x86)"):
         base = os.environ.get(environment)
         if base:
             candidates.extend(Path(base).joinpath("Java").glob("*"))
     seen: set[str] = set()
-    for candidate in candidates:
+    def installed_homes():
+        # Preserve the existing preference order. Only consult additional local
+        # registrations if none of those candidates provides this exact target.
+        yield from candidates
+        from .idea_environment import IdeaBuildPreferences, IdeaEnvironmentImporter
+        from .toolchain import JavaToolchainResolver
+
+        yield from IdeaEnvironmentImporter().registered_jdk_homes()
+        yield from (candidate.home for candidate in JavaToolchainResolver().candidates(
+            preferences=IdeaBuildPreferences(), explicit_reference=None, for_build=True,
+        ))
+
+    for candidate in installed_homes():
         home = candidate.resolve(strict=False)
         key = os.path.normcase(str(home))
         if key in seen:
@@ -957,6 +977,14 @@ class PersistentJdtCompileSession:
         processor_entries: Sequence[Path] = (),
         processor_names: Sequence[str] = (),
         processor_options: dict[str, str | None] | None = None,
+        generated_source_directory: Path | None = None,
+        processor_source_roots: Sequence[Path] | None = None,
+        module_name: str | None = None,
+        module_descriptor: Path | None = None,
+        module_path: Sequence[Path] = (),
+        patch_module: str | None = None,
+        add_reads: Sequence[str] = (),
+        add_exports: Sequence[str] = (),
         java_agents: Sequence[str] = (),
         extra_jvm_arguments: Sequence[str] = (),
         min_heap_mb: int = 64,
@@ -1020,9 +1048,22 @@ class PersistentJdtCompileSession:
             path.expanduser().resolve(strict=True) for path in processor_entries
         )
         self.java_agents = tuple(java_agents)
-        self._lombok = LombokConfigurationInputs(self.root, enabled=bool(self.java_agents))
+        self._lombok = LombokConfigurationInputs(self.root, enabled=bool(self.java_agents), java_agents=self.java_agents)
+        self._processor_inputs = ProcessorFileInputs()
+        self.module_name = module_name
+        self.module_descriptor = module_descriptor
+        self.module_path = tuple(Path(p) for p in module_path)
+        self.patch_module = patch_module
+        self.add_reads = tuple(add_reads)
+        self.add_exports = tuple(add_exports)
+        self.processor_source_roots = (tuple(Path(p) for p in processor_source_roots)
+                                       if processor_source_roots is not None else None)
+        self.generated_source_directory = (
+            Path(generated_source_directory).resolve(strict=False)
+            if generated_source_directory is not None else None
+        )
         from .processor_inputs import ProcessorInputs
-        self._processor_inputs = ProcessorInputs(({
+        self._declared_inputs = ProcessorInputs(({
             "module_root": str(module_root), "name": "plain-fixture", "scope": "main",
             "source_roots": [str(p) for p in self.source_roots],
         },) if module_root is not None else ())
@@ -1150,8 +1191,12 @@ class PersistentJdtCompileSession:
                 self.startup_timings["worker_start_ms"] = round((time.monotonic() - worker_start) * 1000, 1)
                 with self._state_lock:
                     self._client = client
-                self._processor_inputs.refresh()
+                self._lombok.generated_roots = self._generated_source_origins()
+                self._processor_inputs.configure(self._processor_input_scopes())
+                self._configure_processor_source_paths(client)
+                self._declared_inputs.refresh()
                 self._lombok.refresh(client, self._source_map, force=True)
+                config_changed = self._lombok.dirty | self._processor_inputs.refresh(self._source_map)
                 if reuse_workspace and not self.workspace_reopened:
                     raise JdtCompileError(
                         "JDT_WORKSPACE_NOT_REOPENED",
@@ -1181,9 +1226,8 @@ class PersistentJdtCompileSession:
                         "INCREMENTAL" if reuse_workspace else "FULL",
                         source_changes_pending=False,
                         touched_sources=tuple(self._source_map[source].relative_to(self.private_project).as_posix()
-                                              for source in self._lombok.dirty) if reuse_workspace else (),
+                                              for source in config_changed) if reuse_workspace else (),
                     )
-                    self._lombok.built(client, self._source_map)
                 if self.test_source_roots or self.baseline_main_output is not None:
                     self._native_full_resource_manifest = (
                         self._native_resource_manifest()
@@ -1281,9 +1325,8 @@ class PersistentJdtCompileSession:
                     "JDT_SESSION_NOT_READY", "The JDT CompileSession is not active."
                 )
             touched: list[str] = []
-            config_changed = set(self._lombok.refresh(self._client, self._source_map))
-            config_changed.update(self._processor_inputs.changed_sources(self._source_map))
-            self._processor_inputs.dirty.update(self._lombok.generated_dirty)
+            config_changed = self._configuration_source_changes()
+            config_changed.update(self._declared_inputs.changed_sources(self._source_map))
             selected = {}
             index_changed = False
             for raw in dict.fromkeys((*source_files, *config_changed)):
@@ -1327,6 +1370,7 @@ class PersistentJdtCompileSession:
             retained = set(owners) | set(planned)
             for source in selected:
                 old = self._source_map.pop(source, None)
+                self._verification_baseline = None
                 self._source_stamps.pop(source, None)
                 if old is not None and old not in retained:
                     old.unlink(missing_ok=True)
@@ -1349,8 +1393,8 @@ class PersistentJdtCompileSession:
                            for source in self._lombok.dirty if source in self._source_map)
             touched = list(dict.fromkeys(touched))
             if touched:
-                if self._processor_inputs.dirty:
-                    payload = base64.b64encode("\n".join(sorted(self._processor_inputs.dirty)).encode()).decode()
+                if self._declared_inputs.dirty:
+                    payload = base64.b64encode("\n".join(sorted(self._declared_inputs.dirty)).encode()).decode()
                     response = self._client.command("INVALIDATE_PROCESSORS\t" + payload)
                     if response.get("ok") is not True:
                         raise JdtCompileError("PROCESSOR_INVALIDATION_FAILED", response.get("message", "Processor invalidation failed."))
@@ -1359,10 +1403,6 @@ class PersistentJdtCompileSession:
                     source_changes_pending=False,
                     touched_sources=tuple(touched),
                 )
-                self._lombok.built(self._client, self._source_map)
-                if result.compile_ok:
-                    self._processor_inputs.built()
-                    self.save_source_index()
                 # Fast Test still overlays its baseline test resources. Runtime
                 # keeps resources outside bin, so its reload copies none.
                 if self.baseline_main_output is not None or self.baseline_test_output is not None:
@@ -1394,7 +1434,7 @@ class PersistentJdtCompileSession:
     ) -> Path | None:
         matches: list[Path] = []
         for root, _baseline, destination, encoding in self._source_locations():
-            if source.is_relative_to(root) and self._source_included(source, root):
+            if source.is_relative_to(root) and self._source_included(source, root, destination):
                 relative = (
                     source_relative_path(content, source.name, encoding)
                     if content is not None else None
@@ -1438,6 +1478,8 @@ class PersistentJdtCompileSession:
         stamp = self._source_stamp(source)
         if stamp is not None:
             self._source_map[source] = private
+            if self._source_stamps.get(source) != stamp:
+                self._verification_baseline = None
             self._source_stamps[source] = stamp
 
     def workspace_source_changes(self) -> tuple[Path, ...]:
@@ -1456,8 +1498,8 @@ class PersistentJdtCompileSession:
         changed.update(set(self._source_map) - observed)
         with self._operation_lock:
             if self._client is not None:
-                changed.update(self._lombok.refresh(self._client, self._source_map))
-                changed.update(self._processor_inputs.changed_sources(self._source_map))
+                changed.update(self._configuration_source_changes())
+                changed.update(self._declared_inputs.changed_sources(self._source_map))
         result = tuple(sorted(changed, key=str))
         log_diagnostic(
             logger, logging.INFO,
@@ -1473,7 +1515,69 @@ class PersistentJdtCompileSession:
     def workspace_source_roots(self) -> tuple[Path, ...]:
         return (*self.source_roots, *self.test_source_roots)
 
-    def _source_included(self, source: Path, root: Path) -> bool:
+    @property
+    def module_metadata(self) -> dict:
+        return dict(self._worker_ready_frame.get("module_metadata", {}))
+
+    def module_runtime_scopes(self):
+        return {self.private_project.name: {
+            "output": self.output_directory, "module_path": self.module_path,
+            "resources": (), "scope": "main",
+        }}
+
+    def capture_runtime_module_packages(self) -> dict[Path, tuple[str, ...]]:
+        """Snapshot named-module packages once per application JVM, not per edit."""
+        if not any(info.get("module_name") for info in self.module_metadata.values()):
+            return {}
+        with self._operation_lock:
+            if self._client is None:
+                raise JdtCompileError("JDT_SESSION_NOT_READY", "JDT is not running.")
+            result = self._client.command("MODULE_PACKAGES")
+        if result.get("ok") is not True:
+            raise JdtCompileError("MODULE_PACKAGES_FAILED", result.get("message", "Cannot read module packages."))
+        scopes = self.module_runtime_scopes()
+        return {Path(scopes[name]["output"]): tuple(info["packages"])
+                for name, info in result["modules"].items() if info is not None}
+
+    def _processor_input_scopes(self) -> dict[Path, dict]:
+        return {self.private_project: self.processor_options} if self.processor_entries else {}
+
+    def _processor_source_scopes(self) -> dict[Path, tuple[Path, ...]]:
+        roots = self.workspace_source_roots() if self.processor_source_roots is None else self.processor_source_roots
+        return {self.private_project: roots} if self.processor_entries else {}
+
+    def _configure_processor_source_paths(self, client) -> None:
+        scopes = self._processor_source_scopes()
+        if not scopes:
+            return
+        encode = lambda value: base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+        mapping = self.root / "apt-source-paths.txt"
+        mapping.write_text("".join(encode(project.name) + "\n" + "".join(
+            encode(project.name) + "\t" + encode(root) + "\n" for root in roots)
+            for project, roots in scopes.items()), encoding="utf-8")
+        result = client.command("APT_SOURCE_PATH\t" + encode(mapping))
+        if result.get("ok") is not True:
+            raise JdtCompileError("APT_SOURCE_PATH_FAILED", result.get("message", "Cannot configure processor source paths."))
+
+    def _processor_source_reads(self, client) -> dict:
+        scopes = self._processor_source_scopes()
+        if not scopes:
+            return {}
+        result = client.command("APT_SOURCE_INPUTS")
+        if result.get("ok") is not True:
+            raise JdtCompileError("APT_SOURCE_PATH_FAILED", result.get("message", "Cannot read processor source dependencies."))
+        return {str(project): result.get("projects", {}).get(project.name, {}) for project in scopes}
+
+    def _configuration_source_changes(self) -> set[Path]:
+        return (set(self._lombok.refresh(self._client, self._source_map))
+                | self._processor_inputs.refresh(self._source_map))
+
+    def _generated_source_origins(self) -> dict[Path, Path]:
+        if self.generated_source_directory is None or not self.processor_entries:
+            return {}
+        return {self.private_project / ".apt_generated": self.generated_source_directory}
+
+    def _source_included(self, source: Path, root: Path, destination: Path | None = None) -> bool:
         return True
 
     def mark_published(self) -> None:
@@ -1485,24 +1589,28 @@ class PersistentJdtCompileSession:
         with self._state_lock:
             self._pending_outputs.clear()
 
-    def save_source_index(self) -> None:
-        value = {
-            str(source): [
+    def indexed_sources(self, filenames=None):
+        """Expose the same package layout to live consumers and workspace persistence."""
+        for source, private in self._source_map.items():
+            if filenames is not None and source.name not in filenames:
+                continue
+            yield str(source), [
                 private.relative_to(self.private_project).as_posix(),
                 list(self._source_stamps.get(source, ())),
             ]
-            for source, private in self._source_map.items()
-        }
+
+    def save_source_index(self) -> None:
         path = self.root / "source-index.json"
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps({
             "source_layout": "package-v1",
-            "sources": value,
+            "sources": dict(self.indexed_sources()),
             "compile_state": self._working_compile_state,
             "error_count": self._last_compile_error_count,
             "diagnostics": self._last_compile_diagnostics,
             "lombok_configuration": self._lombok.snapshot(),
-            "processor_inputs": self._processor_inputs.snapshot(),
+            "processor_file_inputs": self._processor_inputs.snapshot(),
+            "processor_inputs": self._declared_inputs.snapshot(),
         }), encoding="utf-8")
         replace_workspace_file(temporary, path)
 
@@ -1607,10 +1715,9 @@ class PersistentJdtCompileSession:
     def _synchronize_persisted_sources(self) -> None:
         index = self.root / "source-index.json"
         if index.is_file():
-            self._processor_inputs.restore(json.loads(index.read_text(encoding="utf-8")).get("processor_inputs", {}))
-        if self._lombok.enabled and index.is_file():
-            self._lombok.restore(json.loads(index.read_text(encoding="utf-8")).get("lombok_configuration", {}))
+            self._restore_compile_input_state(json.loads(index.read_text(encoding="utf-8")))
         self._source_map.clear()
+        self._verification_baseline = None
         self._source_stamps.clear()
         groups = {}
         for root, baseline, destination, encoding in self._source_locations():
@@ -1623,16 +1730,21 @@ class PersistentJdtCompileSession:
                 destination_root=destination, encoding=encoding,
             )
 
+    def _restore_compile_input_state(self, saved: dict) -> None:
+        self._lombok.restore(saved.get("lombok_configuration", {}))
+        self._processor_inputs.restore(saved.get("processor_file_inputs", {}))
+        self._declared_inputs.restore(saved.get("processor_inputs", {}))
+
     def _restore_persisted_source_map(self) -> None:
         """Reconnect original source paths without changing the saved mirror."""
 
         self._source_map.clear()
+        self._verification_baseline = None
         self._source_stamps.clear()
         index = self.root / "source-index.json"
         if index.is_file():
             saved = json.loads(index.read_text(encoding="utf-8"))
-            self._lombok.restore(saved.get("lombok_configuration", {}))
-            self._processor_inputs.restore(saved.get("processor_inputs", {}))
+            self._restore_compile_input_state(saved)
             self._working_compile_state = saved.get("compile_state", "valid")
             self._last_compile_error_count = saved.get("error_count", 0)
             self._last_compile_diagnostics = tuple(saved.get("diagnostics", ()))
@@ -1688,7 +1800,7 @@ class PersistentJdtCompileSession:
         sources_by_key: dict[str, list[Path]] = {}
         for source_root, baseline_root in zip(source_roots, baseline_roots):
             for baseline_source in sorted(baseline_root.rglob("*.java")):
-                if not self._source_included(source_root / baseline_source.relative_to(baseline_root), source_root):
+                if not self._source_included(source_root / baseline_source.relative_to(baseline_root), source_root, destination_root):
                     continue
                 if baseline_source.is_symlink():
                     raise JdtCompileError(
@@ -1760,7 +1872,7 @@ class PersistentJdtCompileSession:
             source_roots, baseline_roots
         ):
             for baseline_source in sorted(baseline_root.rglob("*.java")):
-                if not self._source_included(source_root / baseline_source.relative_to(baseline_root), source_root):
+                if not self._source_included(source_root / baseline_source.relative_to(baseline_root), source_root, destination_root):
                     continue
                 if baseline_source.is_symlink():
                     raise JdtCompileError(
@@ -1880,6 +1992,14 @@ class PersistentJdtCompileSession:
             command.extend(
                 ["--test-classpath-file", str(test_classpath_file)]
             )
+        for option, values in (("module-path", self.module_path), ("add-reads", self.add_reads),
+                               ("add-exports", self.add_exports)):
+            if values:
+                path = self.root / (option + ".txt")
+                path.write_text("".join(str(value) + "\n" for value in values), encoding="utf-8")
+                command.extend(["--" + option + "-file", str(path)])
+        if self.patch_module:
+            command.extend(["--patch-module", self.patch_module])
         return command
 
     def _start_worker(self, *, reuse_workspace: bool = False) -> JdtWorkerClient:
@@ -2068,6 +2188,9 @@ class PersistentJdtCompileSession:
             self._last_compile_diagnostics = diagnostics if not compile_ok else ()
             self._last_compile_error_count = error_count if not compile_ok else 0
         try:
+            self._lombok.built(client)
+            self._processor_inputs.built(self._processor_source_reads(client))
+            self._declared_inputs.built()
             if not self._save_workspace_locked(client):
                 raise JdtCompileError(
                     "JDT_WORKSPACE_SAVE_FAILED",

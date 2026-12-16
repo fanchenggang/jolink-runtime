@@ -122,7 +122,7 @@ def test_live_test_model_cannot_borrow_new_disk_preferences(model, monkeypatch):
     replacement = SimpleNamespace()
     monkeypatch.setattr(manager, "_start_build_world", lambda **kw: seen.append(kw["world"].build_preferences) or replacement)
     assert manager._ensure_project(attempt) is replacement
-    assert closed == [True] and seen == [new]
+    assert closed == [] and seen == [new]  # The refreshed compiler model decides reuse.
     assert live.configuration_snapshot["build_preferences"] == old
 
 
@@ -144,6 +144,19 @@ def test_workspace_identity_follows_resolved_configuration_not_build_choice(cach
     runtime_only = {**preferences, "project_jdk_name": "different-runtime"}
     same = f.pipeline._stabilize(replace(prepared, build_preferences_identity=runtime_only))
     assert same.jdt_build_world_plan.fingerprint == first
+
+
+@pytest.mark.parametrize("system", ["maven", "gradle"])
+def test_stabilizing_a_model_keeps_its_captured_configuration_baseline(cached_launch, system):
+    f = cached_launch
+    prepared = f.pipeline.prepare(Context(), f.request, attempt_directory=f.attempt)
+    prepared = replace(prepared, build_system=system)
+    captured = dict(prepared.jdt_build_world_plan.configuration_stamps)
+    config = prepared.jdt_build_world_plan.project_root / "pom.xml"
+    config.write_text(config.read_text() + "\n<!-- edited after Probe -->")
+    stabilized = f.pipeline._stabilize(prepared)
+    assert stabilized.jdt_build_world_plan.configuration_stamps == captured
+    assert JdtLaunchService.configuration_rejection(stabilized).data["error_code"] == "BUILD_CONFIGURATION_CHANGED"
 
 
 def test_running_model_uses_its_own_build_preferences_snapshot(model, monkeypatch):

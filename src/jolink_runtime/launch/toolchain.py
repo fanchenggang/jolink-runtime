@@ -34,6 +34,11 @@ class JavaToolchainCandidate:
     detected_major_version: int | None = None
     detected_compiler_major_version: int | None = None
 
+    @classmethod
+    def from_home(cls, home: Path, source: str):
+        home = home.resolve(strict=False)
+        return cls(home, java_executable_path(home), home / "bin" / ("javac.exe" if _IS_WINDOWS else "javac"), source)
+
     @property
     def has_runtime(self) -> bool:
         return self.java_executable.is_file()
@@ -357,17 +362,7 @@ class JavaToolchainResolver:
             if key in seen:
                 continue
             seen.add(key)
-            executable_suffix = ".exe" if _IS_WINDOWS else ""
-            candidates.append(
-                JavaToolchainCandidate(
-                    home=normalized,
-                    java_executable=java_executable_path(normalized),
-                    javac_executable=(
-                        normalized / "bin" / f"javac{executable_suffix}"
-                    ),
-                    source=source,
-                )
-            )
+            candidates.append(JavaToolchainCandidate.from_home(normalized, source))
         return tuple(candidates)
 
     @staticmethod
@@ -431,6 +426,13 @@ class JavaToolchainResolver:
         )
 
 
+def wrapper_argv(wrapper: Path) -> tuple[str, ...]:
+    """Run checked-out wrappers without changing the user's executable bits."""
+    if _IS_WINDOWS or os.access(wrapper, os.X_OK):
+        return (str(wrapper),)
+    return ("/bin/sh", str(wrapper))
+
+
 class MavenToolResolver:
     """Resolve Maven command candidates without invoking them."""
 
@@ -462,10 +464,7 @@ class MavenToolResolver:
 
         wrapper = project_root / ("mvnw.cmd" if _IS_WINDOWS else "mvnw")
         if wrapper.is_file():
-            if _IS_WINDOWS or os.access(wrapper, os.X_OK):
-                prefix = (str(wrapper),)
-            else:
-                prefix = ("/bin/sh", str(wrapper))
+            prefix = wrapper_argv(wrapper)
             candidates.append(
                 MavenToolCandidate(
                     argv_prefix=prefix,

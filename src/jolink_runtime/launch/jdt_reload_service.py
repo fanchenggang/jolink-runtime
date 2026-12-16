@@ -8,7 +8,8 @@ from typing import Any
 
 from ..core.models import RuntimeAction, RuntimeResult
 from ..adapters.java.jdwp_client import JDWPCommandOutcomeUnknown, JDWPCommandRejected
-from .jdt_compile_session import JdtCompileError, PersistentJdtCompileSession
+from .jdt_compile_session import JdtCompileError
+from .compiler_profile import compiler_check_warnings
 from .project_session import JavaProjectSession, ProjectSessionError, ReloadStage
 from .reload_coordinator import BackgroundReloadCoordinator
 from .jdt_launch_service import JdtLaunchService
@@ -47,6 +48,23 @@ class JdtReloadService:
 
         return ApplicationWait(pending=pending, result=result)
 
+    def observe_restart(self, snapshot):
+        """Carry the existing operation across a full project's session replacement."""
+        if self._restart_attempt is None:
+            return snapshot
+        session, attempt = self._restart_attempt
+        with session._lock:
+            if attempt.result_data.get("attempt_id") != snapshot.get("attempt_id"):
+                return snapshot
+            status = session.public_status()
+        for field in ("active_operation", "last_reload"):
+            if status[field] is not None and snapshot.get(field) is None:
+                snapshot[field] = status[field]
+                if field == "active_operation":
+                    # Closing the replaced session is not cancellation of the new launch.
+                    snapshot[field]["cancel_requested"] = snapshot.get("cancel_requested", False)
+        return snapshot
+
     def start(
         self, runtime: Any, action: RuntimeAction, *, attempt_id: str,
         generation: int, prepared: Any, project_session: JavaProjectSession,
@@ -56,7 +74,7 @@ class JdtReloadService:
         if configuration_error is not None:
             return configuration_error
         compiler = project_session.compile_session
-        if not isinstance(compiler, PersistentJdtCompileSession) or not compiler.ready:
+        if compiler is None or not compiler.ready:
             return RuntimeResult(ok=False, error="JDT is not running.",
                 data={"error_code": "JDT_SESSION_NOT_READY", "applied": False})
         if not restart and runtime._active_suspension is not None:
@@ -97,7 +115,19 @@ class JdtReloadService:
 
     def apply(self, runtime, compiler, prepared, session, attempt, sources,
               *, restart=False, action=None, attempt_id=None):
+        runtime_changed = False
         if restart:
+            refreshed, runtime_changed = JdtLaunchService().refresh_model(runtime, prepared, session, attempt_id)
+            if refreshed is None:
+                from .project_restart import await_project_restart
+
+                session.transition_reload(ReloadStage.RESTARTING)
+                attempt.apply_method = "restart"
+                started = time.monotonic()
+                initial = runtime.restart_project(action, prepared.request)
+                return await_project_restart(runtime, initial, attempt,
+                    reason="BUILD_WORLD_CHANGED", timing={}, started=started)
+            prepared = refreshed
             sources = compiler.workspace_source_changes()
             attempt.source_files = sources
         root = prepared.jdt_build_world_plan.project_root.resolve(strict=False)
@@ -110,7 +140,14 @@ class JdtReloadService:
         started = time.monotonic()
         try:
             result = compiler.compile(sources)
+            post = getattr(session, "maven_post", None)
+            if post:
+                context = runtime._launch_controller.preparation_context(attempt_id)
+                runtime_changed |= post.update_application(result, context.run_operation)
         except JdtCompileError as error:
+            if error.error_code in {"GRADLE_NATIVE_COMPILE_FAILED", "MAVEN_NATIVE_COMPILE_FAILED", "MAVEN_PLUGIN_DESCRIPTOR_FAILED"}:
+                return RuntimeResult(ok=False, error=str(error), data={
+                    "error_code": error.error_code, "applied": False, **error.context})
             if not compiler.ready:
                 compiler.close()
                 session.clear_compile_session(compiler)
@@ -124,9 +161,14 @@ class JdtReloadService:
             "compile_total_ms": compile_total_ms,
             "jdt_build_ms": result.jdt_build_ms,
             "diagnostics_ms": result.diagnostics_ms,
-            "compiled_source_count": result.compiled_source_count,
             "build_kind": result.actual_build_kind,
         }
+        if result.compiled_source_count is not None:
+            timing["compiled_source_count"] = result.compiled_source_count
+        if getattr(compiler, "strategy", None) in {"gradle_native", "maven_native"}:
+            timing["compile_backend"] = compiler.strategy
+            timing["native_compile_log"] = str(compiler.compile_log)
+            timing.pop("jdt_build_ms")
         if not result.compile_ok:
             return RuntimeResult(ok=False, error="JDT incremental compilation failed.", data={
                 **timing, "error_code": "JDT_COMPILE_FAILED", "applied": False,
@@ -142,37 +184,17 @@ class JdtReloadService:
                     reason_code=reason, message="Restart the application to apply this change.",
                     details=timing,
                 )
-            from .application_wait import application_waiter
-            from .project_restart import restart_compiled
+            from .project_restart import restart_compiled, await_project_restart
 
             session.transition_reload(ReloadStage.RESTARTING)
             attempt.apply_method = "restart"
             started = time.monotonic()
             initial = restart_compiled(
                 runtime, action, attempt_id=attempt_id, prepared=prepared, session=session)
-            payload = {"ok": initial.ok, **initial.data}
-            if initial.error:
-                payload["error"] = initial.error
-            waiter = application_waiter(runtime, "launch", payload)
-            if waiter is not None:
-                while waiter.pending():
-                    time.sleep(0.05)
-                payload = waiter.result()
-            applied = bool(payload.get("ok") and payload.get("launch_phase") == "runtime_active")
-            attempt.applied = applied
-            attempt.startup_ms = round((time.monotonic() - started) * 1000, 1)
-            # The launch observation precedes completion of this same operation.
-            # Do not return its still-pending nested snapshot as the final result.
-            payload.pop("active_operation", None)
-            payload.pop("last_reload", None)
-            error = str(payload.pop("error", ""))
-            ok = bool(payload.pop("ok", False))
-            return RuntimeResult(ok=ok, error=error, data={
-                **payload, **timing, "status": "restarted" if applied else payload.get("status", "failed"),
-                "applied": applied, "apply_method": "restart", "restart_reason": reason,
-                "persistence": "jdt_workspace", "restart_loses_update": False,
-            })
+            return await_project_restart(runtime, initial, attempt, reason=reason, timing=timing, started=started)
 
+        if runtime_changed:
+            return replace_process("RUNTIME_CONFIGURATION_CHANGED")
         if restart:
             from .project_restart import application_jdk_changed
             if application_jdk_changed(prepared):
@@ -190,7 +212,11 @@ class JdtReloadService:
         if (result.runtime_deleted_classes or result.runtime_changed_resources
                 or result.runtime_deleted_resources):
             return replace_process("NON_HOTSWAPPABLE_OUTPUT_DELTA")
-        paths = result.runtime_changed_classes
+        # A FULL build can rewrite an unchanged module descriptor. It is JVM
+        # module metadata, not a loadable class for RedefineClasses. Actual
+        # descriptor edits already refresh the Build World and restart earlier.
+        paths = tuple(path for path in result.runtime_changed_classes
+                      if path.rsplit("/", 1)[-1] != "module-info.class")
         if not paths:
             if restart:
                 return replace_process("NO_CODE_CHANGES")
@@ -201,10 +227,10 @@ class JdtReloadService:
             })
 
         jdwp = runtime._connect()
+        from .hotswap import apply_definitions
         session.transition_reload(ReloadStage.APPLYING_HOTSWAP)
         started = time.monotonic()
         try:
-            from .hotswap import apply_definitions
             reason, names, signatures, deferred = apply_definitions(runtime, jdwp, compiler, prepared, paths)
             if reason:
                 return replace_process(reason)
@@ -218,31 +244,39 @@ class JdtReloadService:
                 "suggested_next_step": "Call restart with hotswap=false to establish the application's code state.",
             })
         apply_ms = round((time.monotonic() - started) * 1000, 1)
-        # RedefineClasses has acknowledged the change. Keep that fact even if
-        # subsequent local bookkeeping or breakpoint refresh fails.
+        # Compiled outputs are already on disk; only nonempty definitions were
+        # applied to loaded classes. Keep that distinction in the returned result.
         attempt.applied = True
         attempt.apply_method = "hotswap" if names else "deferred_load"
         # These are observations of accepted definitions, not a full class digest.
-        runtime._runtime_overlay_state = "active"
-        runtime._runtime_overlay_sources.update(source_names)
-        runtime._code_revision += 1
+        if names:
+            runtime._runtime_overlay_state = "active"
+            runtime._runtime_overlay_sources.update(source_names)
+            runtime._code_revision += 1
         compiler.mark_published()
         if restart and getattr(action, "java_home", None) is not None:
             with runtime._project_state_lock:
                 runtime._last_project_request = prepared.request
                 runtime._project_update_plans[attempt_id] = prepared
-        breakpoints = runtime._refresh_updated_breakpoints(jdwp, signatures)
+        breakpoints = (runtime._refresh_updated_breakpoints(jdwp, signatures) if names
+                       else {"state": "not_required", "stale": [], "warnings": []})
         return RuntimeResult(ok=True, data={
-            **timing, "apply_ms": apply_ms, "status": "reloaded", "applied": True,
+            **timing, "apply_ms": apply_ms,
+            "status": "reloaded" if names else "updated", "applied": True,
             "apply_method": attempt.apply_method, "persistence": "jdt_workspace",
-            "deferred_classes": sorted(deferred),
             "restart_loses_update": False, "redefined_classes": sorted(names),
+            **({"deferred_classes": sorted(deferred), "deferred_class_count": len(deferred)} if deferred else {}),
             "breakpoint_refresh_state": breakpoints["state"],
             "stale_breakpoint_ids": breakpoints["stale"],
-            "warnings": breakpoints["warnings"],
+            "warnings": [*breakpoints["warnings"], *compiler_check_warnings(
+                getattr(prepared.jdt_build_world_plan, "skipped_compiler_checks", ()))],
             "framework_state_refreshed": False,
             **runtime._runtime_overlay_snapshot(),
-            "suggested_next_step": "Trigger a fresh request and verify the changed behavior.",
+            "suggested_next_step": (
+                "Classes in deferred_classes were not loaded when checked; their compiled output is ready "
+                "for normal first loading. Trigger a fresh request and verify the changed behavior."
+                if deferred else "Trigger a fresh request and verify the changed behavior."
+            ),
         })
 
 

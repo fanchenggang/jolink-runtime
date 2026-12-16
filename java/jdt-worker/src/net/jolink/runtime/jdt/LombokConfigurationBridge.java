@@ -23,6 +23,8 @@ import java.util.TreeSet;
 
 /** Keep Lombok's own configuration lookup attached to original source locations. */
 final class LombokConfigurationBridge {
+    private static LombokConfigurationBridge active;
+    private static String inactiveState = response(java.util.Collections.emptyList());
     private final ClassLoader loader;
     private final Class<?> configuration;
     private final Class<?> factoryType;
@@ -42,9 +44,14 @@ final class LombokConfigurationBridge {
     private final Map<String, Object> files = new LinkedHashMap<>();
     private final Map<String, Set<String>> missingImports = new LinkedHashMap<>();
     private final Map<Path, Path> originals;
+    private final Map<Path, Path> generatedRoots;
+    private final Set<Path> sourceDirectories;
 
-    private LombokConfigurationBridge(Map<Path, Path> originals) throws Exception {
+    private LombokConfigurationBridge(Map<Path, Path> originals, Map<Path, Path> generatedRoots,
+            Set<Path> sourceDirectories) throws Exception {
         this.originals = originals;
+        this.generatedRoots = generatedRoots;
+        this.sourceDirectories = sourceDirectories;
         // Use the patched compiler bundle, not JDT Core or the system agent:
         // Equinox gives those loaders separate copies of Lombok's statics.
         configuration = Class.forName("lombok.core.LombokConfiguration", true,
@@ -92,42 +99,39 @@ final class LombokConfigurationBridge {
 
     static String configure(Path mapping) throws Exception {
         Map<Path, Path> originals = new LinkedHashMap<>();
-        Map<Path, Path> roots = new LinkedHashMap<>();
+        Map<Path, Path> generatedRoots = new LinkedHashMap<>();
+        Set<Path> rememberedDirectories = new TreeSet<>();
         for (String line : Files.readAllLines(mapping, StandardCharsets.UTF_8)) {
             if (line.isEmpty()) continue;
             String[] parts = line.split("\t", -1);
-            if (parts.length == 3 && "R".equals(parts[0])) roots.put(decodePath(parts[1]), decodePath(parts[2]));
-            else originals.put(decodePath(parts[0]), decodePath(parts[1]));
-        }
-        for (Map.Entry<Path, Path> root : roots.entrySet()) {
-            originals.put(root.getKey().resolve(".jolink-origin.java"), root.getValue().resolve(".jolink-origin.java"));
-            if (Files.isDirectory(root.getKey())) try (java.util.stream.Stream<Path> files = Files.walk(root.getKey())) {
-                files.filter(path -> path.toString().endsWith(".java")).forEach(path ->
-                    originals.put(path, root.getValue().resolve(root.getKey().relativize(path))));
+            if ("root".equals(parts[0])) {
+                generatedRoots.put(decodePath(parts[1]), decodePath(parts[2]));
+            } else if ("directory".equals(parts[0])) {
+                rememberedDirectories.add(decodePath(parts[1]));
+            } else {
+                originals.put(decodePath(parts[0]), decodePath(parts[1]));
             }
         }
+        Set<Path> sourceDirectories = directories(originals);
+        rememberedDirectories.addAll(generatedRoots.values());
+        sourceDirectories.addAll(rememberedDirectories);
         if (System.getProperty("lombok.disableConfig") != null) {
             List<String> groups = new ArrayList<>();
-            for (Path directory : directories(originals)) {
+            for (Path directory : sourceDirectories) {
                 groups.add(groupJson(directory, "disabled", new TreeSet<>()));
             }
-            return response(groups);
+            active = null;
+            inactiveState = response(groups);
+            return inactiveState;
         }
-        LombokConfigurationBridge bridge = new LombokConfigurationBridge(originals);
+        LombokConfigurationBridge bridge = new LombokConfigurationBridge(originals, generatedRoots, sourceDirectories);
         List<String> groups = bridge.groups();
         Object factory = Proxy.newProxyInstance(bridge.loader, new Class<?>[]{bridge.factoryType},
                 (proxy, method, arguments) -> {
                     URI source = (URI) arguments[0];
                     Path original = null;
                     if (source != null && "file".equalsIgnoreCase(source.getScheme())) {
-                        Path privateSource = Paths.get(source).toAbsolutePath().normalize();
-                        original = bridge.originals.get(privateSource);
-                        if (original == null) for (Map.Entry<Path, Path> root : roots.entrySet()) {
-                            if (privateSource.startsWith(root.getKey())) {
-                                original = root.getValue().resolve(root.getKey().relativize(privateSource));
-                                break;
-                            }
-                        }
+                        original = bridge.originalSource(Paths.get(source).toAbsolutePath().normalize());
                     }
                     Object configurationFile = original == null
                             ? invoke(bridge.forUri, bridge.cache, source)
@@ -135,14 +139,36 @@ final class LombokConfigurationBridge {
                     return bridge.resolver(configurationFile, null);
                 });
         bridge.configuration.getMethod("overrideConfigurationResolverFactory", bridge.factoryType).invoke(null, factory);
+        active = bridge;
         return response(groups);
+    }
+
+    static String state() throws Exception {
+        return active == null ? inactiveState : response(active.groups());
+    }
+
+    private Path originalSource(Path privateSource) {
+        Path original = originals.get(privateSource);
+        if (original != null) return original;
+        Path selected = null;
+        for (Path root : generatedRoots.keySet()) {
+            if (privateSource.startsWith(root) && (selected == null || root.getNameCount() > selected.getNameCount())) {
+                selected = root;
+            }
+        }
+        if (selected == null) return null;
+        original = generatedRoots.get(selected).resolve(selected.relativize(privateSource));
+        // APT files appear during this build, after the original-source snapshot.
+        // Remember their actual logical directories for configuration invalidation.
+        sourceDirectories.add(original.getParent());
+        return original;
     }
 
     private List<String> groups() throws Exception {
         @SuppressWarnings("unchecked")
         Map<String, Object> keys = (Map<String, Object>) keyType.getMethod("registeredKeys").invoke(null);
         List<String> groups = new ArrayList<>();
-        for (Path directory : directories(originals)) {
+        for (Path directory : sourceDirectories) {
             Set<String> inputs = new TreeSet<>();
             // forUri requires an existing source file; logical APT output has
             // not been written to the native build directory. Start the same
