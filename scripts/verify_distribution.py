@@ -545,7 +545,7 @@ async def verify_mcp(
 
                     listed = await session.list_tools()
                     assert {tool.name for tool in listed.tools} == {
-                        "java_application", "java_fast_test", "java_status", "java_debugger",
+                        "java_application", "java_fast_test", "java_compile", "java_scratch", "java_status", "java_debugger",
                     }
 
                     await verify_owned_flow(session, directory, breakpoint_line)

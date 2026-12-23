@@ -11,7 +11,9 @@ def git_output(root, *args):
     try:
         return subprocess.check_output(
             ["git", "--no-optional-locks", "-C", str(root), *args],
-            stderr=subprocess.DEVNULL, timeout=15,
+            # Never inherit the MCP transport. Git for Windows can block on
+            # the pipe while the server is waiting for its next request.
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ValueError("Git could not read this project or revision. Check changes or pass source_files.") from exc
@@ -69,7 +71,8 @@ def affected(manager, arguments):
         recent = {(record.comparison["project_path"], s.partition("#")[0])
                   for record in manager._history.values() if record.comparison
                   for s in record.comparison["selection"]}
-        project = manager._project
+        project = next((w._project for w in (manager, *getattr(manager, "_peers", ()))
+                        if w._project and w._project.project_root == root), None)
     rows, visited = [], set()
     unreadable = 0
     for module, directory in _test_roots(root, project) if names else ():

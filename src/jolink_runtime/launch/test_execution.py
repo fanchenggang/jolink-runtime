@@ -356,6 +356,11 @@ def run_test_executions(runner, project, attempt, directory):
         # without replacing the cached project's native test JVM configuration.
         if getattr(attempt, "java_home", ""):
             options["java_executable"] = java_executable_path(attempt.java_home)
+        if env := getattr(attempt, "env", None):
+            options["environment"] = {**options.get("environment", project.runner_environment), **env}
+        if properties := getattr(attempt, "system_properties", None):
+            options["jvm_arguments"] = (*options.get("jvm_arguments", project.runner_jvm_arguments),
+                                        *(f"-D{key}={value}" for key, value in properties.items()))
         notices.update(changes)
         if execution:
             ids.append(execution["id"])

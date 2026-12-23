@@ -33,7 +33,7 @@ def test_release_calls_route_to_advertised_tool(tool):
 
     async def scenario():
         for action in tool.inputSchema["properties"]["action"]["enum"]:
-            kwargs = {"tool": tool.name} if tool.name == "java_fast_test" else {}
+            kwargs = {"tool": tool.name} if tool.name in {"java_fast_test", "java_compile", "java_scratch"} else {}
             await verifier.call_payload(Session(), {"action": action}, **kwargs)
             assert calls[-1] == (tool.name, {"action": action})
 

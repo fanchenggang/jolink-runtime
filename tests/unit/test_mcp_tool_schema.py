@@ -16,6 +16,8 @@ def test_mcp_product_surface_exposes_focused_tools() -> None:
     assert [tool.name for tool in tools] == [
         "java_application",
         "java_fast_test",
+        "java_compile",
+        "java_scratch",
         "java_status",
         "java_debugger",
     ]
@@ -43,7 +45,9 @@ def test_public_descriptions_focus_on_calls_not_compiler_internals() -> None:
 
 
 def test_focused_schemas_expose_only_their_public_actions() -> None:
-    application, fast_test, status, debugger = get_mcp_tools()
+    application, fast_test, compile_tool, scratch, status, debugger = get_mcp_tools()
+    assert compile_tool.inputSchema["required"] == ["project_path"]
+    assert scratch.inputSchema["required"] == ["project_path", "source_file"]
     actions = application.inputSchema["properties"]["action"]["enum"]
     wait_mode = debugger.inputSchema["properties"]["wait_mode"]
     http_trigger = debugger.inputSchema["properties"]["http_trigger"]
@@ -83,12 +87,12 @@ def test_focused_schemas_expose_only_their_public_actions() -> None:
 
 
 def test_product_schemas_advertise_known_fields_and_local_hosts() -> None:
-    application, fast_test, status, debugger = get_mcp_tools()
+    application, fast_test, compile_tool, scratch, status, debugger = get_mcp_tools()
     host = application.inputSchema["properties"]["host"]
 
     assert all(
         tool.inputSchema["additionalProperties"] is False
-        for tool in (application, fast_test, status, debugger)
+        for tool in (application, fast_test, compile_tool, scratch, status, debugger)
     )
     assert host["enum"] == ["127.0.0.1", "localhost"]
 

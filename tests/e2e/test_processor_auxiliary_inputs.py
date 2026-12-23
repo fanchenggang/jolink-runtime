@@ -34,7 +34,7 @@ public class Generator extends AbstractProcessor {
  public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment round) {
   for (Element root : round.getRootElements()) {
    String name = root.getSimpleName().toString();
-   String generated = name.equals("Input") ? "Aux" : name.equals("TestInput") ? "TestAux" : null;
+   String generated = name.equals("Input") ? "GeneratedAux" : name.equals("TestInput") ? "TestAux" : null;
    if (generated == null) continue;
    try {
     if (processingEnv.getOptions().get("receipt") != null) {
@@ -84,7 +84,7 @@ def _fixture(tmp_path, system):
     test_input = _write(project / "config files/test.txt", "test-alpha\n")
     expected = _write(project / "expected.txt", "alpha\ntest-alpha")
     if system == "maven":
-        group = "io.jolink.aux.p" + uuid.uuid4().hex
+        group = "io.jolink.auxiliary.p" + uuid.uuid4().hex
         _command([*_maven_arguments(), "org.apache.maven.plugins:maven-install-plugin:3.1.2:install-file",
                   f"-Dfile={jar}", f"-DgroupId={group}", "-DartifactId=generator", "-Dversion=1",
                   "-Dpackaging=jar"], tmp_path, env, tmp_path / "processor-install.log")
@@ -93,7 +93,7 @@ def _fixture(tmp_path, system):
 <properties><maven.compiler.source>8</maven.compiler.source><maven.compiler.target>8</maven.compiler.target>
 <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>
 <dependencies><dependency><groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version><scope>test</scope></dependency></dependencies>
-<build><plugins><plugin><artifactId>maven-resources-plugin</artifactId><version>3.3.0</version></plugin>
+<build><plugins><plugin><artifactId>maven-resources-plugin</artifactId><version>3.3.1</version></plugin>
 <plugin><artifactId>maven-compiler-plugin</artifactId><version>3.10.1</version><configuration>
 <annotationProcessorPaths><path><groupId>{group}</groupId><artifactId>generator</artifactId><version>1</version></path></annotationProcessorPaths>
 <compilerArgs><arg>-Ainput={main_input.as_posix()}</arg></compilerArgs></configuration>
@@ -127,7 +127,7 @@ tasks.named('compileTestJava') {{ options.compilerArgs = ['-Ainput={test_input.a
 test {{ useJUnit() }}
 ''')
     _write(project / "src/main/java/example/Input.java",
-           "package example; public class Input {public static String value(){return generated.Aux.value();}}")
+           "package example; public class Input {public static String value(){return generated.GeneratedAux.value();}}")
     _write(project / "src/main/java/example/App.java", APP)
     _write(project / "src/test/java/example/TestInput.java", "package example; public class TestInput {}")
     _write(project / "src/test/java/example/AuxTest.java", '''package example;
@@ -221,7 +221,7 @@ def test_auxiliary_file_changes_reach_test_and_application(tmp_path, system):
                     assert changed["compiled_source_count"] > 0 and changed["apply_method"] == "hotswap", changed
                     assert _http(port) == "bravo"
                     # Only test scope's input changes. Main class outputs must stay untouched.
-                    main_outputs = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (tmp_path / "cache").rglob("Aux.class")}
+                    main_outputs = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (tmp_path / "cache").rglob("GeneratedAux.class")}
                     assert main_outputs
                     test_input.write_text("test-beta\n", encoding="utf-8")
                     expected.write_text("bravo\ntest-beta", encoding="utf-8")
@@ -330,7 +330,7 @@ def test_removing_processor_parameter_refreshes_both_compilers(tmp_path, system)
                     unchanged_report = (receipt.read_bytes(), receipt.stat().st_mtime_ns)
                     build_file.write_text(original, encoding="utf-8")
                     await calls.tests()
-                    assert_parameter_removed_from_inputs("fast-test")
+                    assert_parameter_removed_from_inputs(("fm" if system == "maven" else "fg") if os.name == "nt" else "fast-test")
                     assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == unchanged_report
                     assert (await calls.tests())["compiled_source_count"] == 0
 
@@ -338,7 +338,7 @@ def test_removing_processor_parameter_refreshes_both_compilers(tmp_path, system)
                     # asking the user to issue a separate stop/launch sequence.
                     restarted = await calls.application(dict(action="restart", timeout=30))
                     assert restarted["apply_method"] == "restart" and restarted["startup_state"] == "ready", restarted
-                    assert_parameter_removed_from_inputs("jdt-workspaces")
+                    assert_parameter_removed_from_inputs("app" if os.name == "nt" else "jdt-workspaces")
                     assert _http(port) == "alpha"
                     assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == unchanged_report
 

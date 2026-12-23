@@ -81,10 +81,12 @@ def _native(root, paths, started):
 def verification_report(manager, arguments):
     run_id = arguments["test_run_id"]
     with manager._lock:
+        from .test_concurrency import find_attempt
         record = manager._history.get(run_id)
+        attempt = find_attempt(manager, run_id)
     if record is None:
         from .fast_test_manager import FastTestManagerError
-        raise FastTestManagerError("TEST_NOT_FINISHED" if manager._active and manager._active.test_run_id == run_id
+        raise FastTestManagerError("TEST_NOT_FINISHED" if attempt and not attempt.done.is_set()
                                    else "TEST_RUN_NOT_FOUND", "A retained, finished run is required.")
     root = record.options["project_path"]
     current = revision(root)

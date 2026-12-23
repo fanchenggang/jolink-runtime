@@ -29,7 +29,8 @@ def application_waiter(runtime, action: str, initial: dict) -> ApplicationWait |
     if action == "test":
         manager = runtime._fast_tests
         with manager._lock:
-            attempt = manager._active or manager._last
+            from .test_concurrency import find_attempt
+            attempt = find_attempt(manager, initial.get("test_run_id"))
             if attempt is None or attempt.test_run_id != initial.get("test_run_id"):
                 return None
         return ApplicationWait(

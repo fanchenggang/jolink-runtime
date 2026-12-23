@@ -1,7 +1,7 @@
 # Java Runtime 文档入口
 
 当前公开接口是 `java_application`、`java_fast_test`、`java_status`、
-`java_debugger` 四个 MCP Tool。
+`java_debugger`、`java_compile`、`java_scratch` 六个 MCP 工具。
 
 - [MCP 调用契约](mcp-contract-v0.1.md)
 - [当前启动流程](project-launch-contract-v0.1.md)

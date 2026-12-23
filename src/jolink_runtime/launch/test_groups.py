@@ -9,7 +9,7 @@ def _module_runs(manager, parent):
     groups = parent.groups
     if not groups:
         # Let the native reactor probe identify the module and its effective test roots.
-        child = replace(parent, operation="run", parent=parent, preparation={})
+        child = replace(parent, operation="run", parent=parent, preparation={}, phase_ms={})
         manager._execute_attempt(child)
         matches = child.result.get("selector_matches", {})
         if (child.result.get("error_code") != "FAST_TEST_MODULE_AMBIGUOUS"
@@ -25,7 +25,7 @@ def _module_runs(manager, parent):
     for index, (module, tests) in enumerate(groups, start=1):
         parent.require_not_cancelled()
         child = replace(parent, project_path=Path(module), tests=tuple(tests), operation="run",
-                        parent=parent, preparation={}, groups=(), output_logs=(), comparison=None,
+                        parent=parent, preparation={}, phase_ms={}, groups=(), output_logs=(), comparison=None,
                         compiled_source_count=0, started_monotonic=time.monotonic(),
                         test_run_id=f"{parent.test_run_id}-g{index}")
         manager._execute_attempt(child)
@@ -44,7 +44,7 @@ def run_grouped(manager, parent):
         record = child.comparison
         module = Path(record["project_path"]) if record else child.project_path
         row = {**child.result, "module": str(module), "selection": list(child.tests),
-               "preparation": child.preparation,
+               "preparation": child.preparation, "phase_ms": child.phase_ms,
                "total_ms": round((time.monotonic() - child.started_monotonic) * 1000, 1)}
         rows.append(row)
         parent.output_logs += child.output_logs

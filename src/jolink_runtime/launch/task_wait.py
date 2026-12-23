@@ -8,8 +8,9 @@ def task_waiter(runtime, arguments):
         manager = runtime._fast_tests
         run_id = arguments["test_run_id"]
         with manager._lock:
-            attempt = manager._active
-            if attempt is not None and attempt.test_run_id == run_id:
+            from .test_concurrency import find_attempt
+            attempt = find_attempt(manager, run_id)
+            if attempt is not None and not attempt.done.is_set():
                 from .test_output import read_test_output
                 def result():
                     with manager._lock:

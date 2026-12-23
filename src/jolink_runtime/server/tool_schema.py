@@ -385,7 +385,7 @@ JAVA_RUNTIME_INPUT_SCHEMA = {
             "uniqueItems": True,
             "items": {"type": "string", "minLength": 1},
             "description": (
-                "Explicit Fast Test selectors as unique simple or fully qualified Class or "
+                "Select a simple or qualified class, a class glob such as example.**.*Test, or "
                 "Class#method. Fast Test v1 supports JUnit 4/5 and TestNG."
             ),
         },
@@ -437,7 +437,7 @@ PUBLIC_APPLICATION_ACTIONS = (
     "stop",
     "detach",
 )
-PUBLIC_FAST_TEST_ACTIONS = ("run", "cancel", "result", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record", "affected", "verification_report")
+PUBLIC_FAST_TEST_ACTIONS = ("run", "cancel", "result", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record", "affected", "verification_report", "performance")
 PUBLIC_STATUS_ACTIONS = ("processes", "status", "logs", "wait")
 PUBLIC_DEBUGGER_ACTIONS = (
     "breakpoint",
@@ -542,7 +542,7 @@ JAVA_FAST_TEST_INPUT_SCHEMA["properties"].update({
     "package_prefix": {"type": "string", "description": "For discover: package prefix, including subpackages."},
     "class_name": {"type": "string", "description": "For discover: exact simple or fully qualified class name."},
     "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "For result: discovery page offset."},
-    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100, "description": "For result: discovery page size."},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100, "description": "For result: discovery page size. For performance: recent rows (default 10)."},
     "execution_timeout": {"type": "number", "minimum": 0.1, "maximum": 3600, "default": 300,
                           "description": "Runner execution budget in seconds, shared across test groups; excludes compilation and is separate from the MCP reply timeout. Reruns inherit the original value unless overridden."},
     "java_home": {"type": "string", "description": "JDK home for running tests; overrides the project's test JVM. Omit to follow project settings. Also used for project preparation when build_java_home is omitted."},
@@ -606,6 +606,38 @@ JAVA_FAST_TEST_INPUT_SCHEMA["allOf"] = [
      "then": {"properties": {"action": {"const": "run"}}}},
     {"if": {"required": ["groups"]}, "then": {"required": ["action"], "properties": {"action": {"const": "run_grouped"}}}},
 ]
+_RUN_OVERRIDES = {
+    "env": {"type": "object", "additionalProperties": {"type": ["string", "null"]},
+            "description": "Environment overrides for this JVM only. A null value unsets the variable."},
+    "system_properties": {"type": "object", "additionalProperties": {"type": "string"},
+                          "description": "Per-run JVM system properties, without the -D prefix."},
+}
+JAVA_FAST_TEST_INPUT_SCHEMA["properties"].update(deepcopy(_RUN_OVERRIDES))
+JAVA_FAST_TEST_INPUT_SCHEMA["allOf"].append({
+    "if": {"anyOf": [{"required": [key]} for key in _RUN_OVERRIDES]},
+    "then": {"properties": {"action": {"enum": ["run", "run_grouped", "discover"]}}},
+})
+_BUILD_OPTIONS = {key: deepcopy(JAVA_FAST_TEST_INPUT_SCHEMA["properties"][key]) for key in (
+    "project_path", "build_system", "java_home", "build_java_home", "maven_home", "maven_settings", "timeout")}
+_BUILD_OPTIONS["action"] = {"type": "string", "enum": ["run"], "default": "run"}
+_BUILD_OPTIONS["project_path"]["description"] = "Maven or Gradle Java module directory."
+JAVA_COMPILE_INPUT_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["project_path"],
+    "properties": {**_BUILD_OPTIONS,
+        "scope": {"enum": ["main", "test"], "default": "main", "type": "string",
+                  "description": "Compile main only, or main and test without running tests."},
+        "source_files": deepcopy(JAVA_FAST_TEST_INPUT_SCHEMA["properties"]["source_files"])},
+}
+JAVA_SCRATCH_INPUT_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["project_path", "source_file"],
+    "properties": {**_BUILD_OPTIONS, **_RUN_OVERRIDES,
+        "source_file": {"type": "string", "minLength": 1, "description": "UTF-8 Java source, absolute or module-relative."},
+        "classpath": {"type": "string", "enum": ["main", "test"], "default": "test"},
+        "main_class": {"type": "string", "minLength": 1, "description": "Defaults to the declared package and filename."},
+        "args": {"type": "array", "items": {"type": "string"}},
+        "execution_timeout": {"type": "number", "minimum": 0.1, "maximum": 3600, "default": 300,
+                              "description": "Combined scratch javac and Java execution budget in seconds."}},
+}
 JAVA_STATUS_INPUT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -704,6 +736,7 @@ JAVA_APPLICATION_DESCRIPTION = (
     "Deferred classes remain on disk until normal loading; verify actual application behavior."
 )
 JAVA_FAST_TEST_DESCRIPTION = (
+    "Supports class patterns like Billing*Test and example.**.*Test in a module, plus per-run env and system_properties. "
     "Run selected Java tests in Maven or Gradle projects, incrementally compiling "
     "changed sources. Supports JUnit 4/5 and TestNG. No application "
     "launch is required, and an existing application is left running. "
@@ -721,7 +754,7 @@ JAVA_FAST_TEST_DESCRIPTION = (
     "error diagnostics, failed-test details, and captured test stdout/stderr without rerunning tests. "
     "Result includes the last 50 lines of combined test output (up to 16 KiB), output_truncated, "
     "and local log_files paths. Read those files directly when more output is needed. "
-    "Use discover for target-module framework discovery (filters and pagination), history for the last 20 session records, "
+    "Use performance for persistent timings and cache hit rates, optionally filtered by project_path. Independent builds can run concurrently. Use discover for target-module framework discovery (filters and pagination), history for the last 20 session records, "
     "or rerun_failed with the original test_run_id after fixing source. Use run_grouped across modules. "
     "Use compare for two run IDs or exported comparison_record objects. Dynamic factories are containers. "
     "execution_timeout (0.1-3600 seconds, default 300) bounds Runner execution per module across its execution groups, independently of timeout. "
@@ -761,6 +794,19 @@ def get_mcp_tools() -> list[types.Tool]:
             inputSchema=deepcopy(JAVA_FAST_TEST_INPUT_SCHEMA),
         ),
         types.Tool(
+            name="java_compile",
+            description="Incrementally compile a Java module and its dependencies without running tests or starting an app. "
+                        "Wait with java_status using test_run_id. Read or cancel via java_fast_test.",
+            inputSchema=deepcopy(JAVA_COMPILE_INPUT_SCHEMA),
+        ),
+        types.Tool(
+            name="java_scratch",
+            description="Compile and execute one trusted Java file in a separate JVM on the current project classpath. "
+                        "Uses temporary output and runs with local permissions. Wait with java_status using test_run_id. "
+                        "Read or cancel via java_fast_test.",
+            inputSchema=deepcopy(JAVA_SCRATCH_INPUT_SCHEMA),
+        ),
+        types.Tool(
             name="java_status",
             description=JAVA_STATUS_DESCRIPTION,
             inputSchema=deepcopy(JAVA_STATUS_INPUT_SCHEMA),
@@ -774,6 +820,7 @@ def get_mcp_tools() -> list[types.Tool]:
 
 
 __all__ = [
+    "JAVA_COMPILE_INPUT_SCHEMA", "JAVA_SCRATCH_INPUT_SCHEMA",
     "JAVA_APPLICATION_DESCRIPTION",
     "JAVA_APPLICATION_INPUT_SCHEMA",
     "JAVA_DEBUGGER_DESCRIPTION",

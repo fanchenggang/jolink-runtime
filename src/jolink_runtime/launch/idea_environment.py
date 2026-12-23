@@ -83,6 +83,34 @@ def build_preferences_key(values: Mapping[str, Any] | None, build_system: str) -
     return key
 
 
+def same_build_preferences(saved, current, system, project, selected_home):
+    """Reuse a resolved model across equivalent absolute and inferred JDK choices."""
+    old = build_preferences_key(saved, system)
+    new = build_preferences_key(current, system)
+    if old == new:
+        return True
+    if not selected_home or not current:
+        return False
+    for key in ("build_jdk_reference", "build_jdk_homes"):
+        old.pop(key, None)
+        new.pop(key, None)
+    if old != new:
+        return False
+    from .project_jdk import build_candidates
+    from .toolchain import JavaToolchainResolver
+    preferences = IdeaBuildPreferences(
+        project_jdk_name=current.get("project_jdk_name"),
+        maven_runner_jdk_name=current.get("maven_runner_jdk_name"),
+        jdk_homes_by_name={name: tuple(map(Path, paths))
+                           for name, paths in current.get("jdk_homes_by_name", {}).items()},
+    )
+    candidates = JavaToolchainResolver().candidates(
+        preferences=preferences, explicit_reference=None, for_build=True)
+    candidates = build_candidates(candidates, preferences, project, system)
+    return bool(candidates and candidates[0].home == Path(selected_home)
+                and candidates[0].has_compiler and candidates[0].has_runtime)
+
+
 class IdeaEnvironmentImporter:
     """Best-effort IDEA toolchain metadata import; never executes a command."""
 

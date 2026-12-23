@@ -17,7 +17,7 @@ from .jdt_compilation import open_compile_session, initialize_compile_session, a
 from .project_session import JavaProjectSession
 from .maven_test_post import MavenTestPost
 from .runtime_preparation import prepared_runtime
-from .idea_environment import IdeaEnvironmentImporter, build_preferences_key
+from .idea_environment import IdeaEnvironmentImporter, same_build_preferences
 from .build_environment import apply_build_preferences
 from .jpms_runtime import compiler_vm_arguments, module_runtime, module_vm_arguments
 from .gradle_module_world import dormant_language_roots, mixed_sources_present
@@ -66,12 +66,12 @@ class JdtLaunchService:
             runtime_module_packages=compiler.capture_runtime_module_packages() if modular.name else {})
 
     @staticmethod
-    def configuration_rejection(prepared):
+    def configuration_rejection(prepared, *, request=None):
         plan = prepared.jdt_build_world_plan
         if plan is None:
             return None  # Direct/non-JDT runtimes do not own a Probe model.
         try:
-            request = getattr(prepared, "request", None)
+            request = request or getattr(prepared, "request", None)
             preferences = apply_build_preferences(
                 IdeaEnvironmentImporter().import_for_build(plan.project_root, prepared.build_system),
                 build_java_home=getattr(request, "build_java_home", None),
@@ -79,11 +79,9 @@ class JdtLaunchService:
                 maven_settings=getattr(request, "maven_settings", None),
             )
             saved_preferences = getattr(prepared, "build_preferences_identity", None)
-            preferences_match = saved_preferences is None or build_preferences_key(
-                saved_preferences, prepared.build_system
-            ) == build_preferences_key(
-                preferences.cache_values(),
-                prepared.build_system,
+            preferences_match = saved_preferences is None or same_build_preferences(
+                saved_preferences, preferences.cache_values(), prepared.build_system, plan.project_root,
+                getattr(getattr(prepared, "build_jdk", None), "home", None),
             )
             current = build_configuration_stamps(
                 plan.project_root, prepared.build_system, plan.configuration_inputs

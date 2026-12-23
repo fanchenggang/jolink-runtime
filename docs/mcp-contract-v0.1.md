@@ -41,7 +41,8 @@ performs it before sending a request, is outside this server-side tolerance.
 ### Tool surface
 
 - `java_application`: `launch`, `attach`, `restart`, `stop`, `detach`
-- `java_fast_test`: `run` (default), `cancel`, `result`, `discover`, `history`, `rerun_failed`, `run_grouped`, `comparison_record`, `compare`, `affected`, `verification_report`
+- `java_compile` and `java_scratch` accept `run` (default)
+- `java_fast_test`: `run` (default), `cancel`, `result`, `discover`, `history`, `rerun_failed`, `run_grouped`, `comparison_record`, `compare`, `affected`, `verification_report`, `performance`
 - `java_status`: `processes`, `status`, `logs`, `wait`
 - `java_debugger`: `breakpoint`, `exception`, `wait_event`, `threads`,
   `stack`, `variables`, `evaluate`, `step`, `resume`, `cleanup_debug_state`
@@ -169,6 +170,67 @@ Cached launches may not create a new build log because no build-tool invocation
 was needed; their compiler errors remain available through `details`.
 `mcp.log` continues to be written locally; neither status mode includes
 `server_diagnostics` or the private logging configuration.
+
+Use `java_compile(project_path=..., scope="main")` for production sources or
+`scope="test"` for both scopes. Point to the module directory. The application
+and test preparation paths supply their respective incremental compilers.
+A successful compile reports `main_compile_ok` and, for test scope, `test_compile_ok`.
+It executes no tests and leaves a managed application unchanged.
+
+`java_scratch(project_path=..., source_file=..., classpath="test")` runs a trusted
+UTF-8 Java file in a separate process with local permissions. Use `classpath="main"`
+for the application classpath. The module is the working directory. The filename
+and package determine the default entry point. Override with `main_class` and supply
+program arguments in `args`. Temporary compilation uses javac with annotation
+processing off. Read `stage`, `exit_code`, `output` and `output_truncated`. The temporary
+output directory is removed on completion. Program side effects are real.
+Both tools share Fast Test's task slot, timeout, wait and cancellation protocol.
+Pass the original `test_run_id` to `java_status(action="wait")` or
+`java_fast_test(action="result"|"cancel")`.
+
+Fast Test accepts class globs such as `Billing*Test` and `example.**.*Test` in the
+selected module, optionally followed by a literal method name. Every pattern
+must match. `matched_classes` lists the matches before framework discovery.
+For multiple modules, use explicit groups. Per-run `env` (strings or null for
+removal) and `system_properties` (strings) override the JVM environment and
+properties for Fast Test and scratch execution. Failed-test reruns inherit
+them. They are excluded from build model configuration. Avoid passing secrets.
+
+### Local performance history
+
+`java_fast_test(action="performance", project_path=..., limit=10)` reads up to
+1,000 completed task records retained locally across server restarts. Omit
+`project_path` for all projects. A path filters by the exact submitted project
+directory. The limit (1 to 200) only controls the newest rows returned.
+Session-local `history` and `result` still retain 20 tasks and their details.
+
+`operations` reports task counts and timing medians per operation, including
+failures and cancellations. `completed_tests` includes single-module runs and
+failed-test reruns that returned test results, including assertion failures.
+Its memory hit rate divides memory hits by tasks with a recorded model.
+Disk reuse, memory reuse and fresh probes have separate medians. Missing
+measurements are excluded. Bootstrap can include initial compilation, so
+the timings should not be added. `phase_ms` records lock wait, compiler and
+test post-processing, class selection, source baseline and Git when applicable.
+Times are milliseconds except `finished_at` (Unix seconds).
+
+The local cache file `performance.sqlite3` stores a project path hash, task ID,
+timings, counts, cache information and result codes. It excludes selectors,
+source, logs, environment and property values. `JOLINK_PERFORMANCE_DB` can
+choose a separate file. Storage failures are logged without changing test outcomes.
+
+Independent projects can run concurrently. A second submission in an active
+Maven reactor, Gradle build or nested project returns `TEST_ALREADY_RUNNING`
+and the existing task ID. Use each ID for wait, result or cancel. When multiple
+tasks are active the test status summary includes `active_test_run_ids`.
+Windows uses short workspace roots under `%LOCALAPPDATA%/jl` for application,
+Maven test and Gradle test compilation. Older workspace files are left intact.
+
+An outdated named IDEA SDK may be superseded by an installed JDK matching
+the project's Java level. Explicit JDK paths remain authoritative. Equivalent
+automatic and explicit selections can reuse the same resolved build model.
+
+### Fast Test execution
 
 `java_fast_test` is independent of an application JVM. It requires `project_path`
 and explicit `tests` for run, or `test_run_id` for cancel/result. Omitted action is

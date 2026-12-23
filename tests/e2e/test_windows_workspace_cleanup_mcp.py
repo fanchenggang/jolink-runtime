@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import sys
+from pathlib import Path
 
 import anyio
 import pytest
@@ -112,8 +113,8 @@ serve()
                 for line in (tmp_path / "mcp-False.log").read_text(encoding="utf-8").splitlines()
                 if "LONG_PATH_SEEDED " in line
             ]
-            assert any("fast-test" in path for path in seeded_paths), seeded_paths
-            assert any("jdt-workspaces" in path for path in seeded_paths), seeded_paths
+            assert any(Path(path).parent.name == "fm" for path in seeded_paths), seeded_paths
+            assert any(Path(path).parent.name == "app" for path in seeded_paths), seeded_paths
             native_tests(root, dict(os.environ), ["compile", "test"], [])
             evidence.append({"step": "native-maven-compile-test", "passed": True})
         finally:

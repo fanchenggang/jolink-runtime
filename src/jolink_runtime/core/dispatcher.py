@@ -301,13 +301,15 @@ _APPLICATION_OPERATIONS = {
     "java_fast_test": {"run": "test", "cancel": "cancel_test", "result": "test_result",
                        "run_grouped": "run_grouped", "compare": "compare", "comparison_record": "comparison_record",
                        "affected": "affected", "verification_report": "verification_report",
-                       "history": "history", "rerun_failed": "rerun_failed", "discover": "discover"},
+                       "history": "history", "performance": "performance", "rerun_failed": "rerun_failed", "discover": "discover"},
 }
 
 
 def runtime_operation(tool_name: str, arguments: dict[str, Any]) -> str:
     """One public-action mapping for dispatch, waiting and preparation progress."""
     action = str(arguments.get("action", "run" if tool_name == "java_fast_test" else ""))
+    if tool_name in {"java_compile", "java_scratch"}:
+        return "test"  # Use the same cancellable background task and wait protocol.
     if tool_name in _APPLICATION_OPERATIONS:
         return _APPLICATION_OPERATIONS[tool_name].get(action, "")
     return action
@@ -347,7 +349,11 @@ class Dispatcher:
     ) -> dict[str, Any]:
         """Dispatch a migrated tool call and return its parsed JSON object."""
         args = dict(arguments or {})
-        if tool_name == "java_fast_test" and ("test_file" in args or args.get("action") in {"affected", "verification_report", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record"}
+        if tool_name in {"java_compile", "java_scratch"}:
+            from ..launch.test_operations import dispatch_test_operation
+            return dispatch_test_operation(self.sessions.get_runtime(session_key)._fast_tests,
+                                           dict(args, action=tool_name.removeprefix("java_")))
+        if tool_name == "java_fast_test" and ("env" in args or "system_properties" in args or "test_file" in args or args.get("action") in {"affected", "verification_report", "performance", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record"}
                 or args.get("action") == "result" and ("offset" in args or "limit" in args)):
             from ..launch.test_operations import dispatch_test_operation
             return dispatch_test_operation(self.sessions.get_runtime(session_key)._fast_tests, args)

@@ -184,13 +184,20 @@ class JdtWorkspaceLease:
                 self._ownership = None
 
 
+def windows_workspace_root(kind: str) -> Path:
+    # Keep Java package names intact. The workspace key already identifies
+    # the project and module, so a second project hash is unnecessary.
+    return jolink_cache_root().parent / "jl" / kind
+
+
 class JdtWorkspaceStore:
     def __init__(self, root: Path | None = None) -> None:
-        self.root = (
-            root.expanduser().resolve(strict=False)
-            if root is not None
-            else jolink_cache_root() / "jdt-workspaces"
-        )
+        if root is not None:
+            self.root = root.expanduser().resolve(strict=False)
+        elif os.name == "nt":
+            self.root = windows_workspace_root("app")
+        else:
+            self.root = jolink_cache_root() / "jdt-workspaces"
 
     def workspace_root(self, project_root: Path, module_root: Path) -> Path:
         project_key = hashlib.sha256(

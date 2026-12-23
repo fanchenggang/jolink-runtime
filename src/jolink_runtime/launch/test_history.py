@@ -31,6 +31,9 @@ class RetainedTestRun:
         )}
         options["test_task"] = getattr(attempt, "test_task", "")
         options["timeout_seconds"] = attempt.timeout_seconds
+        for key in ("env", "system_properties"):
+            if attempt.operation in {"run", "run_grouped"} and (value := getattr(attempt, key, None)):
+                options[key] = dict(value)
         return cls(deepcopy(attempt.summary()), deepcopy(attempt.snapshot()),
                    options, tuple(attempt.output_logs), tuple(attempt.discovered_tests), deepcopy(attempt.comparison),
                    attempt.baseline, attempt.head, attempt.started_at)

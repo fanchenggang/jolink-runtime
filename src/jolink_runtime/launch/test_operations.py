@@ -7,6 +7,9 @@ from pathlib import Path
 def dispatch_test_operation(manager, arguments):
     try:
         action = arguments.get("action", "run")
+        if action == "performance":
+            from .performance import performance
+            return performance(arguments.get("project_path"), arguments.get("limit", 10))
         if action == "affected":
             from .test_impact import affected
             return affected(manager, arguments)
@@ -20,7 +23,8 @@ def dispatch_test_operation(manager, arguments):
             def resolve(value):
                 return manager.comparison_record(value) if isinstance(value, str) else value
             return compare_runs(resolve(arguments["baseline"]), resolve(arguments["current"]))
-        if "test_file" in arguments or action == "run_grouped":
+        overrides = {key: arguments[key] for key in ("env", "system_properties") if key in arguments}
+        if action in {"compile", "scratch", "run", "run_grouped"}:
             from .test_location import location_project
             root = Path(arguments["project_path"]).resolve(strict=True)
             source_files = tuple(str(root / file) for file in arguments.get("source_files", ()))
@@ -36,12 +40,14 @@ def dispatch_test_operation(manager, arguments):
                 groups.setdefault(module, []).extend(group["tests"])
             return manager.start(project_path=root, tests=arguments.get("tests", ()),
                 source_files=source_files, groups=tuple((m, tuple(dict.fromkeys(t))) for m, t in groups.items()),
-                location=location, operation=action, short_wait_seconds=0,
+                location=location, operation=action, short_wait_seconds=0, **overrides,
+                scope=arguments.get("scope", "main") if action == "compile" else arguments.get("classpath", "test"),
+                scratch={k: arguments[k] for k in ("source_file", "main_class", "args") if k in arguments},
                 timeout_seconds=arguments.get("execution_timeout", 300),
                 **{key: arguments[key] for key in ("java_home", "build_java_home", "maven_home", "maven_settings", "build_system", "test_task") if key in arguments})
         if arguments["action"] == "discover":
             return manager.start(project_path=Path(arguments["project_path"]), tests=(), source_files=(),
-                operation="discover", discovery_offset=arguments.get("offset", 0), discovery_limit=arguments.get("limit", 100), package_prefix=arguments.get("package_prefix", ""), class_name=arguments.get("class_name", ""),
+                operation="discover", **overrides, discovery_offset=arguments.get("offset", 0), discovery_limit=arguments.get("limit", 100), package_prefix=arguments.get("package_prefix", ""), class_name=arguments.get("class_name", ""),
                 timeout_seconds=arguments.get("execution_timeout", 300), short_wait_seconds=0,
                 **{key: arguments[key] for key in ("java_home", "build_java_home", "maven_home", "maven_settings", "build_system", "test_task") if key in arguments})
         if arguments["action"] == "result":

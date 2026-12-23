@@ -12,7 +12,7 @@ from .jdt_workspace_store import JdtWorkspaceStore, jolink_cache_root
 from .test_build_world import JavaTestBuildWorld
 from .gradle_module_world import dormant_language_roots, mixed_sources_present
 from .toolchain import JavaToolchainCandidate
-from .idea_environment import build_preferences_key
+from .idea_environment import same_build_preferences
 from .gradle_probe import environment_input_stamps as _environment_inputs
 from .configuration_inputs import (
     configuration_file_stamps,
@@ -63,6 +63,7 @@ class FastTestCache:
         self.last_miss_details = {}
         self.last_miss_reason = "no_saved_model"
         self.root = root or jolink_cache_root() / "fast-test"
+        self._compact = root is None and os.name == "nt"
 
     def _directory(self, project: Path, build_system: str) -> Path:
         key = hashlib.sha256(
@@ -72,6 +73,9 @@ class FastTestCache:
         return self.root / key
 
     def workspace_store(self, project: Path, build_system: str) -> JdtWorkspaceStore:
+        if self._compact:
+            from .jdt_workspace_store import windows_workspace_root
+            return JdtWorkspaceStore(windows_workspace_root("fm" if build_system == "maven" else "fg"))
         return JdtWorkspaceStore(self._directory(project, build_system) / "workspace")
 
     def configuration_inputs(self, project: Path, build_system: str) -> tuple[Path, ...]:
@@ -280,8 +284,9 @@ class FastTestCache:
         try:
             if mixed_sources_present(snapshot.get("dormant_language_roots", {})):
                 return "new_language_sources"
-            if build_preferences_key(snapshot.get("build_preferences"), build_system) != build_preferences_key(
-                build_preferences, build_system
+            if not same_build_preferences(
+                snapshot.get("build_preferences"), build_preferences, build_system, project,
+                snapshot.get("selected_build_home") or snapshot.get("build_jdk", {}).get("home"),
             ):
                 return "build_preferences_changed"
             prepared = preparation_stamps(

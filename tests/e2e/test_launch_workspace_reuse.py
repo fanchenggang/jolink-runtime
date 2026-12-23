@@ -1,6 +1,7 @@
 """Real Probe/MCP/JDT/HTTP coverage for configuration-only cache invalidation."""
 
 import shutil
+from pathlib import Path
 import http.client
 import os
 import json
@@ -11,6 +12,10 @@ from java_support import open_mcp_session, reserve_local_port, temporary_stderr
 from test_application_java_home import call, setup
 from test_build_configuration_mcp import project_fixture
 from test_review_model_cache import response
+
+
+def _app_workspace(line):
+    return "app" in Path(line).parts if os.name == "nt" else "jdt-workspaces" in line
 
 
 @pytest.mark.mcp_java_e2e
@@ -52,7 +57,11 @@ public class ReadyTest {
                 java_home=homes[8], ready_port=port, jdwp_port=reserve_local_port())
     settings = root / "custom-settings.xml"
     if system == "maven":
-        settings.write_text("<settings/>")
+        # Mutate only a fixture copy, keeping the supplied offline repository settings intact.
+        if configured := os.environ.get("JOLINK_TEST_MAVEN_SETTINGS"):
+            shutil.copyfile(configured, settings)
+        else:
+            settings.write_text("<settings/>")
         args["maven_settings"] = str(settings)
     log_root = tmp_path / "cache"
 
@@ -61,8 +70,10 @@ public class ReadyTest {
 
     def assert_full_counts(count):
         full = [line for line in logs().splitlines() if "requested=FULL actual=FULL" in line]
-        assert sum("jdt-workspaces" in line for line in full) == count, full
-        assert sum("fast-test" in line for line in full) == count, full
+        scope = "fm" if system == "maven" else "fg"
+        assert sum(_app_workspace(line) for line in full) == count, full
+        assert sum(scope in Path(line).parts if os.name == "nt" else "fast-test" in line
+                   for line in full) == count, full
 
     def classes():
         return {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in log_root.rglob("*.class")}
@@ -262,7 +273,7 @@ public class ReuseTest {
                 oracle.write_text("v2")
         build_lines = [line for path in (tmp_path / "cache").rglob("mcp.log")
                        for line in path.read_text().splitlines()
-                       if "jdt-workspaces" in line and "jdt.build.finished" in line]
+                       if _app_workspace(line) and "jdt.build.finished" in line]
         assert len(build_lines) == 2, build_lines
         assert "requested=FULL actual=FULL" in build_lines[0]
         assert "actual=INCREMENTAL" in build_lines[1] and "compiled_sources=1 " in build_lines[1]

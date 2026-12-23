@@ -539,7 +539,7 @@ def test_fast_test_accepts_shared_test_compile_source_target_encoding() -> None:
 
 def test_fast_test_schema_exposes_independent_test_intent() -> None:
     actions = JAVA_FAST_TEST_INPUT_SCHEMA["properties"]["action"]["enum"]
-    assert actions == ["run", "cancel", "result", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record", "affected", "verification_report"]
+    assert actions == ["run", "cancel", "result", "history", "rerun_failed", "discover", "run_grouped", "compare", "comparison_record", "affected", "verification_report", "performance"]
     assert "test" not in JAVA_APPLICATION_INPUT_SCHEMA["properties"]["action"]["enum"]
     assert "tests" not in JAVA_APPLICATION_INPUT_SCHEMA["properties"]
     assert "tests" in JAVA_FAST_TEST_INPUT_SCHEMA["properties"]

@@ -48,6 +48,47 @@ def selection_hints(module_roots, arguments):
     return hints
 
 
+def class_pattern(selector):
+    return "*" in selector or "?" in selector
+
+
+def module_selectors(selectors):
+    """Select the supplied module directory for globs, expanded only after compilation."""
+    return () if any(map(class_pattern, selectors)) else selectors
+
+
+def compiled_classes(root):
+    return sorted(path.relative_to(root).as_posix()[:-6].replace("/", ".")
+                  for path in root.rglob("*.class") if path.name not in {"package-info.class", "module-info.class"})
+
+
+def expand_class_patterns(root, selectors):
+    """Expand class globs in the selected module. Never silently drop an unmatched pattern."""
+    from .fast_test import FastTestError
+    from .source_selection import ant_pattern
+
+    classes = compiled_classes(root)
+    matched = {}
+    expanded = []
+    for selector in selectors:
+        if not class_pattern(selector):
+            expanded.append(selector)
+            continue
+        owner, sep, method = selector.partition("#")
+        if class_pattern(method):
+            raise FastTestError("TEST_PATTERN_INVALID", "Wildcards are supported on class names only.")
+        path = owner.removesuffix(".java").removesuffix(".class").replace(".", "/")
+        pattern = ant_pattern(path if "/" in path else "**/" + path)
+        names = [name for name in classes if ("$" not in name or "$" in owner)
+                 and pattern.fullmatch(name.replace(".", "/"))]
+        matched[selector] = names
+        expanded.extend(name + sep + method for name in names)
+    if missing := [key for key, names in matched.items() if not names]:
+        raise FastTestError("TEST_SELECTOR_NOT_FOUND", "No compiled classes match one or more patterns.",
+                            context={"missing_selectors": missing, "matched_classes": matched})
+    return tuple(dict.fromkeys(expanded)), matched
+
+
 def short_selectors(tests):
     return [s for s in tests if "." not in s.partition("#")[0]]
 

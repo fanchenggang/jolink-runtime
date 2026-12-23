@@ -104,6 +104,7 @@ class ProjectLaunchRequest:
     maven_settings: Path | None = None
     app_args: tuple[str, ...] | None = field(default=None, repr=False)
     vm_args: tuple[str, ...] | None = field(default=None, repr=False)
+    compile_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -178,11 +179,11 @@ class ProjectLaunchPipeline:
         return directory
 
     def _launch_intent(self, request: ProjectLaunchRequest) -> ImportedIdeaLaunch:
-        if request.main_class and not request.launch_name:
+        if request.compile_only or (request.main_class and not request.launch_name):
             imported = ImportedIdeaLaunch(
                 intent=LaunchIntent(
-                    source="arguments", launch_name=request.main_class,
-                    launch_type="java_application", main_class=request.main_class,
+                    source="arguments", launch_name=request.main_class or "<compile>",
+                    launch_type="java_application", main_class=request.main_class or "",
                     working_directory=request.project_path,
                 ),
                 source_file="", configuration_type="",
@@ -204,6 +205,11 @@ class ProjectLaunchPipeline:
     def _select_runtime_java(self, context, intent, preferences, plan, previous, build_log):
         reference = intent.runtime_jdk_reference
         use_target = not reference and not preferences.project_jdk_name
+        if not reference and preferences.project_jdk_name:
+            homes = preferences.jdk_homes_by_name.get(preferences.project_jdk_name, ())
+            if homes:
+                major = JavaToolchainCandidate.from_home(homes[0], "idea_project_jdk").major_version
+                use_target = bool(major and major < plan.target_level)
         runtime = self._select_java(
             context, preferences=preferences,
             explicit_reference=str(plan.target_java_home) if use_target else reference,
@@ -442,7 +448,7 @@ class ProjectLaunchPipeline:
             prepared.artifact_cache_argument,
             f"-Djolink.probe.targetDirectory={module.directory if module else request.project_path}",
             f"-Djolink.probe.outputDirectory={prepared.output_directory}", "-Djolink.probe.scope=runtime"]
-        if module is None:
+        if module is None and intent.main_class:
             command.append(f"-Djolink.probe.mainClass={intent.main_class}")
         if offline: command.append("--offline")
         if preferences.active_profiles: command.extend(["-P", ",".join(preferences.active_profiles)])
@@ -602,6 +608,8 @@ class ProjectLaunchPipeline:
         intent: Any,
     ) -> tuple[Any, Any, tuple[str, ...]]:
         workspace = self._maven.resolve_workspace(project_root)
+        if not intent.main_class:
+            return workspace, next((m for m in workspace.modules if m.directory == project_root), None), ()
         if len(workspace.modules) > 1:
             # A conventional path alone can belong to a different Java package.
             # Keep a named module, otherwise let Maven select from effective roots.

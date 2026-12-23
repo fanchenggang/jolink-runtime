@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import subprocess
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -15,7 +16,9 @@ from test_test_execution_config import run
 
 
 @pytest.mark.mcp_java_e2e
-def test_jdk_conflict_failure_recovery_reuse_restart_and_reopen(tmp_path):
+@pytest.mark.parametrize("named", [False, pytest.param(True, marks=pytest.mark.skipif(
+    os.name != "nt", reason="Windows IDEA registration and legacy path length"))])
+def test_jdk_conflict_failure_recovery_reuse_restart_and_reopen(tmp_path, named):
     require_real_mcp_java_e2e()
     jdk17 = os.environ.get("JOLINK_TEST_JAVA17_HOME")
     jdk21 = os.environ.get("JOLINK_TEST_JAVA21_HOME")
@@ -26,13 +29,26 @@ def test_jdk_conflict_failure_recovery_reuse_restart_and_reopen(tmp_path):
     idea = root / ".idea/workspace.xml"
     xml = ET.parse(idea)
     runner = ET.SubElement(xml.getroot(), "component", name="MavenRunner")
-    ET.SubElement(runner, "option", name="jreName", value=jdk17)
+    ET.SubElement(runner, "option", name="jreName", value="stale17" if named else jdk17)
     xml.write(idea, encoding="unicode")
     original_idea = idea.read_bytes()
     env = {**os.environ, "JAVA_HOME": jdk17,
            "PATH": str(Path(jdk17) / "bin") + os.pathsep + os.environ["PATH"],
            "MAVEN_ARGS": os.environ.get("MAVEN_ARGS", "")}
     overrides = {"build_java_home": jdk21, "java_home": jdk21}
+    if named:
+        env.update(APPDATA=str(tmp_path / "ide"), JAVA21_HOME=jdk21)
+        table = tmp_path / "ide/JetBrains/options/jdk.table.xml"
+        table.parent.mkdir(parents=True)
+        table.write_text(f'<application><jdk><name value="stale17"/><homePath value="{jdk17}"/></jdk></application>')
+        (root / ".idea/misc.xml").write_text(
+            '<project><component name="ProjectRootManager" project-jdk-name="stale17"/></project>')
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        package = "example.management.subscription.promotion.infrastructure.fallback"
+        name = "RemoteMembershipManualGrantServiceFallbackImplementationFactory"
+        extra = root / "src/main/java" / package.replace(".", "/") / (name + ".java")
+        extra.parent.mkdir(parents=True)
+        extra.write_text(f"package {package}; public class {name} {{}}")
     evidence = []
 
     def response():
@@ -66,7 +82,13 @@ def test_jdk_conflict_failure_recovery_reuse_restart_and_reopen(tmp_path):
                             return result
 
                         try:
-                            if not reopened:
+                            if named:
+                                automatic = await run(session, root, ["ReadyTest"], timeout=30)
+                                assert automatic.get("passed"), automatic
+                                assert automatic["phase_ms"]["git"] < 5000
+                                assert Path(automatic["preparation"]["build_java_home"]) == Path(jdk21)
+                                assert automatic["preparation"]["model"] == ("disk" if reopened else "probe")
+                            elif not reopened:
                                 failed = await run(session, root, ["example.ReadyTest"])
                                 evidence.append(failed)
                                 conflict(failed)
@@ -75,13 +97,16 @@ def test_jdk_conflict_failure_recovery_reuse_restart_and_reopen(tmp_path):
                             tested = await run(session, root, ["example.ReadyTest"], **overrides)
                             evidence.append(tested)
                             assert tested.get("passed") is True, tested
+                            if named:
+                                assert tested["preparation"]["model"] == "memory", tested
+                                assert tested["total_ms"] < 15000, tested
                             if reopened:
                                 assert tested["compiled_source_count"] == 0, tested
                             else:
                                 reused = await run(session, root, ["example.ReadyTest"], **overrides)
                                 evidence.append(reused)
                                 assert reused.get("passed") and reused["compiled_source_count"] == 0, reused
-                            launched = await launch(**overrides)
+                            launched = await launch(**({} if named and not reopened else overrides))
                             assert launched.get("launch_phase") == "runtime_active", launched
                             assert response() == "A"
                             if reopened:

@@ -70,10 +70,12 @@ MCP 负责执行，Skill 说明方法，可选的[全局验证准则](rules/joli
 不要求每个问题都使用调试器。先选择最便宜且有用的证据：所选测试、应用状态、日志或
 实际响应；需要时再检查断点、异常、调用栈和变量。
 
-## 四个 MCP 工具
+## 六个 MCP 工具
 
 | 工具 | 用途 |
 |---|---|
+| `java_compile` | 增量编译模块及其依赖。默认只编译主源码，`scope="test"` 包含测试源码 |
+| `java_scratch` | 用项目最新的类路径编译并执行可信的临时 Java 文件。默认使用测试类路径，`classpath="main"` 使用应用类路径 |
 | `java_fast_test` | 运行所选 Java 测试、读取结果详情、取消任务；不要求先启动业务应用 |
 | `java_application` | 启动、增量编译后 HotSwap/重启、停止、attach/detach |
 | `java_status` | 查看进程、精简状态、按需详情和日志 |
@@ -82,6 +84,12 @@ MCP 负责执行，Skill 说明方法，可选的[全局验证准则](rules/joli
 工具描述和参数 schema 是当前接口依据；宿主可能给工具名添加 MCP 服务前缀。
 
 ### Fast Test
+
+只需检查编译时，直接用 `java_compile`。已选好测试时，直接运行 Fast Test 即可。
+不同项目可以并发执行，按各自的 `test_run_id` 等待或取消。同一 Maven 聚合项目或 Gradle 构建内的任务请依次执行。
+
+用 `java_fast_test(action="performance", project_path=...)` 查看跨会话耗时和缓存命中率。
+省略路径可查看本机全部项目，详见[统计口径](docs/mcp-contract-v0.1.md#local-performance-history)。
 
 示例工具：`java_fast_test`，将项目路径和测试选择器替换为实际值：
 

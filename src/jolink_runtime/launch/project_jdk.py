@@ -62,7 +62,14 @@ def language_level(project, system):
 
 def build_candidates(candidates, preferences, project, system):
     """Prefer the target only when the implicit launcher is absent or too old."""
-    if preferences.maven_runner_jdk_name or preferences.project_jdk_name:
+    # A path or JAVA_HOME is a deliberate override. An IDEA SDK name may
+    # simply be stale after switching branches or updating a parent POM.
+    reference = preferences.maven_runner_jdk_name
+    if reference and (reference == "#JAVA_HOME" or Path(reference).expanduser().is_absolute()):
+        return candidates
+    if (reference or preferences.project_jdk_name) and (
+        not candidates or getattr(candidates[0], "source", "") not in {"idea_named_jdk", "idea_project_jdk"}
+    ):
         return candidates
     level = language_level(project, system)
     if not level or (candidates and (candidates[0].major_version or 0) >= level):

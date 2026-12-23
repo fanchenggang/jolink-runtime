@@ -30,6 +30,7 @@ from .http_trigger import (
     parse_http_trigger,
 )
 from .tool_schema import (
+    JAVA_COMPILE_INPUT_SCHEMA, JAVA_SCRATCH_INPUT_SCHEMA,
     JAVA_APPLICATION_INPUT_SCHEMA,
     JAVA_DEBUGGER_INPUT_SCHEMA,
     JAVA_FAST_TEST_INPUT_SCHEMA,
@@ -70,6 +71,8 @@ SERVER_INSTRUCTIONS = (
 )
 
 _TOOL_INPUT_SCHEMAS = {
+    "java_compile": JAVA_COMPILE_INPUT_SCHEMA,
+    "java_scratch": JAVA_SCRATCH_INPUT_SCHEMA,
     "java_application": JAVA_APPLICATION_INPUT_SCHEMA,
     "java_fast_test": JAVA_FAST_TEST_INPUT_SCHEMA,
     "java_status": JAVA_STATUS_INPUT_SCHEMA,
@@ -87,6 +90,7 @@ _TOOL_VALIDATORS = {
 
 def _is_runtime_tool(name: str) -> bool:
     return name in {
+        "java_compile", "java_scratch",
         "java_application",
         "java_fast_test",
         "java_status",
@@ -570,7 +574,7 @@ class RuntimeMCPBoundary:
             result = await self._call_tool(name, args, request_id=request_id)
         finally:
             trace_stage("idle")
-        if name == "java_fast_test" and result.structuredContent:
+        if name in {"java_fast_test", "java_compile", "java_scratch"} and result.structuredContent:
             run_id = result.structuredContent.get("test_run_id")
             if run_id:
                 trace_operation(name, args.get("action", "run"), run_id)
@@ -626,7 +630,7 @@ class RuntimeMCPBoundary:
             except Exception as error:
                 return _call_tool_result({"ok": False, "error_code": getattr(error, "error_code", "TASK_NOT_FOUND"), "error": str(error)})
         wait_for_application = (
-            name in {"java_application", "java_fast_test"} and operation in {"run", "restart", "test", "rerun_failed", "discover", "run_grouped"}
+            name in {"java_application", "java_fast_test", "java_compile", "java_scratch"} and operation in {"run", "restart", "test", "rerun_failed", "discover", "run_grouped"}
         )
 
         if (

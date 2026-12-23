@@ -116,13 +116,20 @@ Debug deeper only when necessary.
 
 ## What it can do
 
-joLink exposes four focused MCP tools:
+joLink exposes six MCP tools.
 
 - `java_application` — project launch, compile-aware restart (HotSwap by default),
   stop, and attach;
 - `java_fast_test` — selected Java tests, result details and cancellation, without an application launch;
+- `java_compile` — incrementally compile main or main and test sources without executing tests
+- `java_scratch` — run a trusted Java file in a fresh JVM with the current module classpath
 - `java_status` — Java process discovery, compact status, on-demand details and logs;
 - `java_debugger` — breakpoints, exception events, stacks, variables, and resume.
+
+Independent builds may run concurrently. Use each returned `test_run_id` to wait
+or cancel. To review persistent timings and model reuse across MCP restarts,
+call `java_fast_test(action="performance", project_path=...)`. Omitting the path
+summarizes all retained projects. See the [performance contract](docs/mcp-contract-v0.1.md#local-performance-history).
 
 After editing a managed project, call `java_application(action=restart)`.
 It incrementally compiles changes in the existing JDT workspace and prefers
@@ -351,6 +358,8 @@ After the MCP server is connected, confirm that these tools are available:
 ```text
 java_application
 java_fast_test
+java_compile
+java_scratch
 java_status
 java_debugger
 ```

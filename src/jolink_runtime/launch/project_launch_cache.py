@@ -21,7 +21,7 @@ from .gradle_probe import environment_input_stamps as _environment_inputs
 from .configuration_inputs import build_configuration_stamps
 from .gradle_module_world import dormant_language_roots, mixed_sources_present
 from .probe_configuration import recorded_configuration_inputs, recorded_probe_inputs
-from .idea_environment import build_preferences_key
+from .idea_environment import same_build_preferences
 
 
 def _schema(build_system):
@@ -160,8 +160,9 @@ class ProjectLaunchCache:
                 or raw.get("build_system") != build_system
             ):
                 return None
-            if build_preferences_key(raw.get("build_preferences"), build_system) != build_preferences_key(
-                build_preferences, build_system
+            if not same_build_preferences(
+                raw.get("build_preferences"), build_preferences, build_system, project_root,
+                raw.get("build_jdk", {}).get("home"),
             ):
                 return None
             # A different entry/module may need a different dependency graph.

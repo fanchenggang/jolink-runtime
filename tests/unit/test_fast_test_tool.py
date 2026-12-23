@@ -35,7 +35,7 @@ def test_test_tool_is_discoverable_and_its_schema_is_focused():
         "maven_home",
         "maven_settings",
         "timeout",
-        "execution_timeout",
+        "execution_timeout", "env", "system_properties",
         "test_file", "line", "groups", "baseline", "current",
         "package_prefix", "class_name", "offset", "limit",
         "test_run_id",

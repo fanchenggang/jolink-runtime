@@ -45,6 +45,8 @@ def test_real_stdio_subprocess_initialize_list_status_and_shutdown(
                     assert [tool.name for tool in listed.tools] == [
                         "java_application",
                         "java_fast_test",
+                        "java_compile",
+                        "java_scratch",
                         "java_status",
                         "java_debugger",
                     ]

@@ -1131,6 +1131,8 @@ public class PersistentFixture {{
         **os.environ,
         "XDG_CACHE_HOME": str(tmp_path / "cache"),
     }
+    if os.name == "nt":
+        environment["LOCALAPPDATA"] = str(tmp_path / "cache")
     java8_home = os.environ.get("JOLINK_TEST_JAVA8_HOME")
     if java8_home:
         environment["JAVA_HOME"] = java8_home
@@ -1178,7 +1180,7 @@ public class PersistentFixture {{
                 assert first["probe_cache_reused"] is False
                 assert first["jdt_bootstrap_build_kind"] == "FULL"
                 states = list(
-                    (tmp_path / "cache/jolink-runtime/jdt-workspaces").glob(
+                    (tmp_path / "cache" / ("jl/app" if os.name == "nt" else "jolink-runtime/jdt-workspaces")).glob(
                         "*/state.json"
                     )
                 )
@@ -1326,9 +1328,8 @@ public class PersistentFixture {{
                         if failed.get("launch_phase") == "failed":
                             break
                         await anyio.sleep(0.05)
-                assert failed["launch_error"]["error_code"] == (
-                    "JDT_STARTUP_COMPILE_FAILED"
-                )
+                # Both attempts reopen a previously initialized workspace.
+                assert failed["launch_error"]["error_code"] == "JDT_COMPILE_FAILED", failed
                 assert failed["process_state"] == "absent"
                 assert not failed.get("pid")
 

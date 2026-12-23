@@ -134,7 +134,7 @@ def test_discover_protocol_error_keeps_stdio_alive():
                             reply = (await receive.receive()).message.root
                             replies[reply.id] = reply
                     assert replies[2].error.code == -32601
-                    assert len(replies[3].result["tools"]) == 4
+                    assert len(replies[3].result["tools"]) == 6
             stderr.seek(0)
             assert "validation errors for ClientRequest" not in stderr.read()
 

@@ -126,6 +126,7 @@ public class ChainTest {
                 assert long["compiled_source_count"] == 22
                 worker_logs = list(
                     cache.glob(
+                        "jl/fm/*/worker.stderr.log" if os.name == "nt" else
                         "jolink-runtime/fast-test/*/workspace/*/worker.stderr.log"
                     )
                 )

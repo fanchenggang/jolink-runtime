@@ -28,6 +28,32 @@ opt-outs and project requirements. If joLink cannot perform the required check,
 use the project's native checks and state what remains unverified. Do not turn a
 verification task into tool installation or treat missing tools as test success.
 
+## Keep the edit loop short
+
+- For a coherent edit, use one relevant joLink check. Avoid repeating the same
+  selection with Maven/Gradle after every edit. Keep native checks for the final
+  version when needed, different release trees, build plugins, packaging, CI,
+  explicit user requests and checks joLink cannot perform.
+- For a compile-only check, default to `java_compile(project_path=..., scope="main")`
+  in place of `mvn -DskipTests compile` or `gradle classes`. Use scope="test" for
+  test-compile/testClasses. If you plan a selected test, run it directly.
+  Avoid launching Maven in parallel for the same verification. Keep native checks
+  for the release, plugin, packaging and other exceptions above.
+- Independent projects can run concurrently. Keep tasks within a shared Maven
+  reactor or Gradle build serial. Wait by test_run_id. For slow feedback use
+  `java_fast_test(action="performance", project_path=...)` for persistent
+  timings and cache hit rates. Use history for session-local outcomes.
+- For a trusted one-off Java main, use `java_scratch(project_path=..., source_file=..., classpath="test")`.
+  Use classpath="main" for production dependencies only. This executes real code
+  in a separate JVM. Check exit_code and output. Both tools use test_run_id for
+  java_status wait and java_fast_test result/cancel. Check tool availability first.
+- Prefer action="run_grouped" for known tests in multiple modules. Use module
+  directories and class globs such as "example.**.*Test" or "Billing*Test"
+  for families of tests. Check matched_classes and actual outcomes.
+- On failure, use rerun_failed to verify a targeted fix, then run the relevant
+  wider selection before handoff. Per-run env and system_properties are inherited
+  on rerun and apply only to the test JVM. Never paste secrets into arguments.
+
 ## How it works
 
 - Native Maven/Gradle probes export resolved source roots, classpaths, compiler and
@@ -69,7 +95,7 @@ with the native build system; passing selected tests is not a substitute for it.
 
 ## Find the tools
 
-Look for `java_fast_test`, `java_application`, `java_status`, and `java_debugger`.
+Look for `java_fast_test`, `java_compile`, `java_scratch`, `java_application`, `java_status`, and `java_debugger`.
 The host may add a server prefix to these names. If tools are deferred, use the
 host's tool search or definition-loading facility to obtain the actual schema.
 Read the relevant schema instead of inventing arguments from the name alone.
@@ -105,10 +131,10 @@ selected as `ServiceTest#works`. Prefer qualified selectors if already known.
 For ambiguous names inspect `selector_matches` or use `discover` and narrow
 the module. Check `preparation.resolved_selectors` for actual selections.
 
-Project builds honor explicit JDKs and IDEA choices. For Fast Test, `java_home`
-also supplies the build JDK unless `build_java_home` is set. With no explicit
-choice, a clear Maven or Gradle language-level declaration can select a newer
-installed build JDK. Check `preparation.build_java_home`, `build_jdk_source`
+Explicit JDK paths take precedence. For Fast Test, `java_home` also supplies
+the build JDK unless `build_java_home` is set. If a named IDEA SDK is too old
+for a clear Maven or Gradle Java level, joLink can select a compatible installed
+JDK without editing the IDE settings. Check `preparation.build_java_home`, `build_jdk_source`
 and any `jdk_compatibility` diagnostics before overriding a project's JDK.
 If the project already pins an incompatible JDK, pass the corrected argument.
 
