@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from functools import lru_cache
 import json
 import os
 import xml.etree.ElementTree as ET
@@ -39,6 +40,16 @@ class MavenProbeError(RuntimeError):
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _version(path):
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@lru_cache(maxsize=32)
+def _staged_digest(path, version):
+    return _sha256(path.read_bytes())
 
 
 def _write_atomic(path: Path, data: bytes, *, mode: int = 0o600) -> None:
@@ -187,18 +198,21 @@ class ProductMavenProbe:
     def load(cls) -> "ProductMavenProbe":
         root = Path(__file__).parent
         try:
-            lock = json.loads(
-                (root / "fast-test-assets.json").read_text(encoding="utf-8")
-            )
-            jar = base64.b64decode(
-                (root / "maven-build-world-probe.jar.b64").read_text(
-                    encoding="ascii"
-                ),
-                validate=False,
-            )
-            pom = canonical_lf_bytes(
-                (root / "maven-build-world-probe.pom").read_bytes()
-            )
+            files = (root / "fast-test-assets.json", root / "maven-build-world-probe.jar.b64",
+                     root / "maven-build-world-probe.pom")
+            return cls._load_assets(tuple((p, _version(p)) for p in files))
+        except OSError as error:
+            raise MavenProbeError("MAVEN_PROBE_UNAVAILABLE", "The bundled Maven Probe assets are unavailable.") from error
+
+    @classmethod
+    @lru_cache(maxsize=2)
+    def _load_assets(cls, files):
+        # Shared by independent projects in this server, including launch and tests.
+        lock_file, jar_file, pom_file = (path for path, _ in files)
+        try:
+            lock = json.loads(lock_file.read_text(encoding="utf-8"))
+            jar = base64.b64decode(jar_file.read_text(encoding="ascii"), validate=False)
+            pom = canonical_lf_bytes(pom_file.read_bytes())
             return cls(lock=lock, jar=jar, pom=pom)
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
             raise MavenProbeError(
@@ -265,7 +279,7 @@ class ProductMavenProbe:
                 f"{self.artifact_id}-{self.version}.{suffix}"
             )
             if destination.exists():
-                if _sha256(destination.read_bytes()) != _sha256(data):
+                if _staged_digest(destination, _version(destination)) != _sha256(data):
                     raise MavenProbeError(
                         "MAVEN_PROBE_REPOSITORY_COLLISION",
                         "The content-addressed Probe repository has different bytes.",

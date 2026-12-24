@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..core.models import RuntimeResult
 from . import compile_observation as observation
-from .configuration_inputs import build_configuration_stamps, environment_input_stamps, plan_preparation_stamps
+from .configuration_inputs import compare_configuration, build_configuration_stamps, environment_input_stamps, plan_preparation_stamps
 from .controller import LaunchCancelled, LaunchPipelineFailure
 from .jdt_compile_session import JdtCompileError
 from .jdt_compilation import open_compile_session, initialize_compile_session, accept_compile_session, reuse_compile_session
@@ -88,7 +88,7 @@ class JdtLaunchService:
                 plan.project_root, prepared.build_system, plan.configuration_inputs
             )
             environment = getattr(plan, "environment_stamps", None)
-            if (preferences_match and plan.configuration_stamps is not None and current == plan.configuration_stamps
+            if (preferences_match and plan.configuration_stamps is not None and compare_configuration(plan.configuration_stamps, current)
                     and (not environment or environment == environment_input_stamps(environment))
                     and (plan.preparation_baseline or {}) == plan_preparation_stamps(plan)
                     and not mixed_sources_present(dormant_language_roots(getattr(plan, "modules", ())))):

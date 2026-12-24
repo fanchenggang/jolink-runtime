@@ -115,6 +115,8 @@ public class ReadyTest {
  }
 }'''.replace("ORACLE", json.dumps(oracle.as_posix())).replace("NATIVE", json.dumps(native.as_posix())))
     env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path / "cache"), "MAVEN_ARGS": "--offline", "GRADLE_ARGS": "--offline", "JOLINK_LOG_LEVEL": "INFO"}
+    # The Windows cache root uses LOCALAPPDATA, including the FULL build log.
+    env["LOCALAPPDATA"] = env["XDG_CACHE_HOME"]
     prepared_resources = tmp_path / "prepared resources"
     if system == "maven":
         env["JAVA_TOOL_OPTIONS"] = f'-Djolink.probe.resourceCache="{prepared_resources.as_posix()}"'

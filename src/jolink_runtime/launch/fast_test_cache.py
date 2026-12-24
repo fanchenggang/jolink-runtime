@@ -93,7 +93,7 @@ class FastTestCache:
         except (OSError, json.JSONDecodeError):
             return False
 
-    def load(self, project: Path, build_system: str, *, build_preferences=None, include_snapshot=False):
+    def load(self, project: Path, build_system: str, *, build_preferences=None, include_snapshot=False, refresh=None):
         self.last_miss_details = {}
         path = self._directory(project, build_system) / "build-world.json"
         try:
@@ -101,7 +101,7 @@ class FastTestCache:
             if raw.get("schema") != _schema(build_system):
                 self.last_miss_reason = "cache_schema_changed"
                 return None
-            reason = self.snapshot_miss_reason(project, build_system, raw, build_preferences=build_preferences, details=self.last_miss_details)
+            reason = self.snapshot_miss_reason(project, build_system, raw, build_preferences=build_preferences, details=self.last_miss_details, refresh=refresh)
             if reason:
                 self.last_miss_reason = reason
                 return None
@@ -285,11 +285,11 @@ class FastTestCache:
         }
 
     @staticmethod
-    def snapshot_is_current(project, build_system, snapshot, *, build_preferences=None):
-        return FastTestCache.snapshot_miss_reason(project, build_system, snapshot, build_preferences=build_preferences) is None
+    def snapshot_is_current(project, build_system, snapshot, *, build_preferences=None, refresh=None):
+        return FastTestCache.snapshot_miss_reason(project, build_system, snapshot, build_preferences=build_preferences, refresh=refresh) is None
 
     @staticmethod
-    def snapshot_miss_reason(project, build_system, snapshot, *, build_preferences=None, details=None):
+    def snapshot_miss_reason(project, build_system, snapshot, *, build_preferences=None, details=None, refresh=None):
         """Compare the supplied model's baseline, never substitute a disk model."""
         try:
             if mixed_sources_present(snapshot.get("dormant_language_roots", {})):
@@ -300,6 +300,7 @@ class FastTestCache:
             ):
                 observation.cache_check(snapshot.get("build_preferences"), build_preferences)
                 return "build_preferences_changed"
+            from .configuration_inputs import changed_inputs, compare_configuration
             prepared = preparation_stamps(
                 snapshot.get("preparation_inputs", ()),
                 snapshot.get("preparation_roots", ()),
@@ -307,20 +308,28 @@ class FastTestCache:
                 snapshot.get("preparation_named_outputs", ()), snapshot.get("preparation_stamps"),
                 snapshot.get("preparation_generated_roots", ()),
             )
-            from .configuration_inputs import changed_inputs
-            if snapshot.get("preparation_stamps") != prepared:
+            before = snapshot.get("preparation_stamps")
+            changed = before != prepared
+            if changed and (refresh is None or build_system != "maven"):
                 if details is not None:
-                    details.update(changed_inputs(snapshot.get("preparation_stamps"), prepared))
+                    details.update(changed_inputs(before, prepared))
                 return "preparation_inputs_changed"
             if snapshot.get("environment_inputs") != _environment_inputs(
                 snapshot.get("environment_inputs", ())
             ):
                 return "environment_changed"
             current = _inputs(project, build_system, snapshot.get("configuration_files", ()))
-            if snapshot.get("inputs") != current:
+            if not compare_configuration(snapshot.get("inputs"), current):
                 if details is not None:
                     details.update(changed_inputs(snapshot.get("inputs"), current))
                 return "build_configuration_changed"
+            if changed:
+                from .maven_resource_refresh import refresh_resources
+                if refresh_resources(before, prepared, snapshot.get("preparation_resource_sets"), refresh):
+                    return None
+                if details is not None:
+                    details.update(changed_inputs(before, prepared))
+                return "preparation_inputs_changed"
             return None
         except OSError:
             return "cache_input_unreadable"

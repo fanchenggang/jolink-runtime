@@ -125,11 +125,15 @@ class JdtWorkspaceLease:
         identity: dict[str, Any],
         reusable: bool,
         ownership=None,
+        fingerprint: str | None = None,
+        reason: str | None = None,
     ) -> None:
         self.root = root
         self.state_file = state_file
         self.identity = dict(identity)
-        self.identity_fingerprint = _fingerprint(self.identity)
+        self.identity_fingerprint = fingerprint or _fingerprint(self.identity)
+        self.reason = reason
+        self.slot = self.busy_slots = 0
         self.reusable = bool(reusable)
         self._initialized = reusable
         self._released = False
@@ -226,34 +230,67 @@ class JdtWorkspaceStore:
         project_key = self.workspace_root(project_root, module_root).name
         # Lock outside the removable directory. Parallel MCP sessions must not
         # delete or reopen another live Worker's mutable Eclipse state.
+        fingerprint = _fingerprint(identity)
+        busy = 0
         slot = 0
         while True:
             root = self.root / (project_key if slot == 0 else f"{project_key}-{slot}")
-            ownership = try_workspace_lock(root.with_name(root.name + ".lease"))
+            ownership = self._try_claim(root)
             if ownership is not None:
-                try:
-                    if not worker_uses_workspace(root):
-                        break
-                except BaseException:
-                    ownership.close()
-                    raise
-                ownership.close()
+                break
+            busy += 1
             slot += 1
         try:
-            return self._claim_owned(root, identity, ownership)
+            state = self._read_json(root / "state.json")
+            if not self._matches(root, state, fingerprint):
+                # A previous concurrent session may have left the matching
+                # compiler in another slot. Never inspect a live slot's state.
+                for other in self.root.glob(project_key + "-[0-9]*"):
+                    suffix = other.name[len(project_key) + 1:]
+                    if not suffix.isdecimal() or int(suffix) <= slot or not other.is_dir():
+                        continue
+                    lock = self._try_claim(other)
+                    if lock is None:
+                        busy += 1
+                        continue
+                    try:
+                        saved = self._read_json(other / "state.json")
+                        if self._matches(other, saved, fingerprint):
+                            ownership.close()
+                            root, state, ownership, slot = other, saved, lock, int(suffix)
+                            break
+                    finally:
+                        if lock is not ownership:
+                            lock.close()
+            lease = self._claim_owned(root, identity, ownership, state, fingerprint)
+            lease.slot, lease.busy_slots = slot, busy
+            return lease
         except BaseException:
             ownership.close()
             raise
 
-    def _claim_owned(self, root: Path, identity: dict[str, Any], ownership) -> JdtWorkspaceLease:
+    @staticmethod
+    def _try_claim(root):
+        lock = try_workspace_lock(root.with_name(root.name + ".lease"))
+        if lock is not None:
+            try:
+                if not worker_uses_workspace(root):
+                    return lock
+            except BaseException:
+                lock.close()
+                raise
+            lock.close()
+        return None
+
+    @staticmethod
+    def _matches(root, state, fingerprint):
+        return (state.get("schema") == JdtWorkspaceLease._SCHEMA
+                and state.get("identity_fingerprint") == fingerprint
+                and (root / "workspace").is_dir())
+
+    def _claim_owned(self, root, identity, ownership, state, identity_fingerprint):
         state_file = root / "state.json"
-        identity_fingerprint = _fingerprint(identity)
-        state = self._read_json(state_file)
-        reusable = bool(
-            state.get("schema") == JdtWorkspaceLease._SCHEMA
-            and state.get("identity_fingerprint") == identity_fingerprint
-            and root.joinpath("workspace").is_dir()
-        )
+        reusable = self._matches(root, state, identity_fingerprint)
         if reusable:
             reason = "identity_matched"
         elif not state:
@@ -284,6 +321,8 @@ class JdtWorkspaceStore:
             identity=identity,
             reusable=reusable,
             ownership=ownership,
+            fingerprint=identity_fingerprint,
+            reason=reason,
         )
         return lease
 

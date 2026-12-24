@@ -9,6 +9,7 @@ src/jolink_runtime/launch/*.gradle text eol=lf
 java/**/*.java text eol=lf
 java/jdt-worker/patches/**/*.txt text eol=lf
 java/jdt-worker/patches/*.txt text eol=lf
+java/jdt-worker/patches/README.md text eol=lf
 java/**/*.xml text eol=lf
 java/**/MANIFEST.MF text eol=lf
 java/**/*.gradle text eol=lf

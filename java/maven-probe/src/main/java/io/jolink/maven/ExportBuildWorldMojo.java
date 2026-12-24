@@ -51,7 +51,7 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
 )
 public final class ExportBuildWorldMojo extends AbstractMojo {
     private static final String SCHEMA = "jolink.maven-build-world-probe.v2";
-    private static final String PROBE_VERSION = "0.1.0-fasttest105-fork1";
+    private static final String PROBE_VERSION = "0.1.0-fasttest105-fork2";
     private static final String IMPLEMENTATION_ID_RESOURCE =
         "/META-INF/jolink/probe-implementation-id.txt";
     private static final String PROCESSOR_SERVICE =
@@ -911,6 +911,12 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
             if (comma) out.append(',');
             out.append('{');
             field(out, "directory", input.getDirectory(), false);
+            if (input instanceof ResourcePreparation.MappedResource) {
+                ResourcePreparation.MappedResource mapped = (ResourcePreparation.MappedResource) input;
+                field(out, "prepared", mapped.prepared, true);
+                field(out, "output", mapped.output, true);
+                out.append(",\"filtering\":").append(mapped.isFiltering());
+            }
             stringList(out, "includes", input.getIncludes(), true);
             stringList(out, "excludes", input.getExcludes(), true);
             out.append('}');

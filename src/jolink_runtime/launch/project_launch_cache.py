@@ -178,9 +178,9 @@ class ProjectLaunchCache:
             configuration = raw.get("configuration_stamps")
             if mixed_sources_present(dormant_language_roots(plan_raw.get("modules", ()))):
                 return None
-            from .configuration_inputs import changed_inputs
+            from .configuration_inputs import changed_inputs, compare_configuration
             current = build_configuration_stamps(project_root, build_system, inputs)
-            if configuration != current:
+            if not compare_configuration(configuration, current):
                 self.last_miss_details = changed_inputs(configuration, current)
                 return None
             from .configuration_inputs import preparation_stamps
@@ -189,13 +189,16 @@ class ProjectLaunchCache:
                                               plan_raw.get("preparation_resource_sets", ()),
                                               plan_raw.get("preparation_named_outputs", ()), baseline,
                                               plan_raw.get("preparation_generated_roots", ()))
-            if baseline != prepared:
-                self.last_miss_details = changed_inputs(baseline, prepared)
-                return None
             # Existing Gradle models already captured their build environment.
             environment = raw.get("environment_inputs", raw.get("gradle_environment"))
             if environment is None or environment != environment_input_stamps(environment):
                 return None
+            if baseline != prepared:
+                from .maven_resource_refresh import refresh_resources
+                if build_system != "maven" or not refresh_resources(
+                        baseline, prepared, plan_raw.get("preparation_resource_sets")):
+                    self.last_miss_details = changed_inputs(baseline, prepared)
+                    return None
             resource_roots = _paths(plan_raw.get("resource_roots"))
             jdt_plan = JdtBuildWorldPlan(
                 configuration_stamps=dict(configuration),

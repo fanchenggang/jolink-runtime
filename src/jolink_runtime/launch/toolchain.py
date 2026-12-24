@@ -154,6 +154,24 @@ def unavailable_java_context(rejected, reference, *, explicit_option=None):
     return details
 
 
+_jdk_versions = {}
+
+
+def _jdk_key(candidate, compiler):
+    # Never cache a PATH shim, a project wrapper or an option-dependent JVM.
+    if any(os.environ.get(k) for k in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")):
+        return None
+    executable = candidate.javac_executable if compiler else candidate.java_executable
+    try:
+        release = candidate.home / "release"
+        if not release.is_file() or executable.parent != candidate.home / "bin":
+            return None
+        return tuple((p, s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                     for p in (release, executable) for s in (p.stat(),))
+    except OSError:
+        return None
+
+
 def probe_java_candidates(resolver, candidates, *, cwd, log, run_operation,
                           for_build, operation_prefix, minimum_version=None):
     """Return the first usable candidate and the observed reasons for rejections."""
@@ -178,6 +196,12 @@ def probe_java_candidates(resolver, candidates, *, cwd, log, run_operation,
         for program in (("java", "javac") if for_build else ("java",)):
             compiler = program == "javac"
             spec = resolver.compiler_probe_spec if compiler else resolver.probe_spec
+            key = _jdk_key(candidate, compiler)
+            field = "detected_compiler_major_version" if compiler else "detected_major_version"
+            version = _jdk_versions.get(key)
+            if version is not None and (minimum_version is None or version >= minimum_version):
+                versions[field] = version
+                continue
             offset = log.stat().st_size if log.is_file() else 0
             result = run_operation(spec(candidate, cwd=cwd, output_capture=log,
                                         operation_name=f"{operation_prefix}_{program}_probe"))
@@ -199,7 +223,11 @@ def probe_java_candidates(resolver, candidates, *, cwd, log, run_operation,
                 rejected.append({**detail, "reason": "version_unavailable" if version is None else "version_too_old",
                                  "program": program, "major": version, "minimum_major": minimum_version})
                 break
-            versions["detected_compiler_major_version" if compiler else "detected_major_version"] = version
+            versions[field] = version
+            if key is not None and version is not None:
+                if len(_jdk_versions) >= 64:
+                    _jdk_versions.clear()
+                _jdk_versions[key] = version
         else:
             return replace(candidate, **versions), rejected
     return None, rejected

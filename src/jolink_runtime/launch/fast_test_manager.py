@@ -383,6 +383,34 @@ class FastTestManager:
         self._operation_lock = threading.Lock()
         self._closed = False
         self._peers: list[FastTestManager] = []
+        self._idle_timer = None
+
+    def _expire_project(self, attempt):
+        # The worker may have been selected again while the timer fired.
+        with self._lock:
+            if self._active is not None or self._last is not attempt or self._idle_timer is None:
+                return
+            self._idle_timer = None
+            project, self._project = self._project, None
+        if project is not None:
+            project.close()
+
+    def _schedule_expiry(self, attempt):
+        if self._project is None or self._closed:
+            return
+        try:
+            seconds = int(os.environ.get("JOLINK_TEST_IDLE_SECONDS", "300"))
+        except ValueError:
+            seconds = 300
+        if seconds > 0:
+            self._idle_timer = threading.Timer(seconds, self._expire_project, (attempt,))
+            self._idle_timer.daemon = True
+            self._idle_timer.start()
+
+    def _cancel_expiry(self):
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
 
     def workers(self):
         return (self, *self._peers)
@@ -473,6 +501,7 @@ class FastTestManager:
                 daemon=True,
             )
             attempt.thread = thread
+            worker._cancel_expiry()
             worker._active = attempt
             thread.start()
         attempt.done.wait(min(max(short_wait_seconds, 0.0), timeout))
@@ -653,6 +682,7 @@ class FastTestManager:
                 if self._active is attempt:
                     self._last = attempt
                     self._active = None
+                    self._schedule_expiry(attempt)
                 attempt.done.set()
 
     def _execute_attempt(self, attempt: TestAttempt) -> None:
@@ -994,10 +1024,10 @@ class FastTestManager:
             and self._test_selection_in_module(project, attempt.tests)
             and self._cache.snapshot_is_current(
                 attempt.project_path, provider.kind, project.configuration_snapshot,
-                build_preferences=preferences,
+                build_preferences=preferences, refresh=attempt.preparation,
             )
         ):
-            attempt.preparation["model"] = "memory"
+            attempt.preparation.update(model="memory", workspace="live", workspace_reason="live_session")
             observation.record(probe_cache_reused=True, cache_reason="memory")
             observation.workspace_claimed(True, "live_session")
             observation.environment(**project.compile_environment)
@@ -1009,7 +1039,9 @@ class FastTestManager:
                 or project.build_system != provider.kind or not project.compiler.ready):
             self._drop_project()
         attempt.state = "bootstrapping"
-        cached = self._cache.load(attempt.project_path, provider.kind, build_preferences=preferences, include_snapshot=True)
+        started = time.monotonic()
+        cached = self._cache.load(attempt.project_path, provider.kind, build_preferences=preferences, include_snapshot=True, refresh=attempt.preparation)
+        attempt.preparation["cache_lookup_ms"] = round((time.monotonic() - started) * 1000, 1)
         if cached is not None:
             world, build_jdk, snapshot = cached
             if self._test_task_matches(world, attempt) and self._test_selection_in_module(world, attempt.tests):
@@ -1135,6 +1167,7 @@ class FastTestManager:
         build_root = maven_build_root(root)
         workspace = MavenWorkspace(root, build_root, build_root / "pom.xml", ())
         attempt.require_not_cancelled()
+        started = time.monotonic()
         build_jdk = self._select_build_jdk(
             preferences, workspace.build_root, log, attempt
         )
@@ -1142,6 +1175,7 @@ class FastTestManager:
             preferences, workspace.build_root, build_jdk, log, attempt
         )
         attempt.require_not_cancelled()
+        attempt.preparation["toolchain_ms"] = round((time.monotonic() - started) * 1000, 1)
         source_settings = preferences.user_settings_file
         if source_settings is None:
             default_settings = Path.home() / ".m2/settings.xml"
@@ -1763,6 +1797,7 @@ class FastTestManager:
                 compiler=previous.compiler, workspace=previous.workspace_lease,
                 configuration_snapshot=configuration_snapshot, compile_backend=attempt.compile_backend,
                 worker_java=worker_java)
+            attempt.preparation["workspace"] = "live"
             project.test_attempts = previous.test_attempts
             return project
         self._drop_project()
@@ -1773,6 +1808,7 @@ class FastTestManager:
             candidate=candidate, worker_java=worker_java, resource_modules=world.modules,
             build_java_home=build_jdk.home,
         )
+        attempt.compile_details.update(workspace_slot=workspace.slot, busy_slots=workspace.busy_slots)
         try:
             return self._run_compiler_initialization_transaction(
                 attempt=attempt,
@@ -1786,7 +1822,7 @@ class FastTestManager:
                     workspace=workspace,
                     configuration_snapshot=configuration_snapshot,
                     worker_java=worker_java,
-                    save_model=saved_snapshot is None,
+                    save_model=saved_snapshot is None or bool(attempt.preparation.get("resource_refresh_count")),
                 ),
                 reuse_workspace=workspace.reusable,
                 probe_refreshed=fresh_model and attempt.compile_backend in {"gradle_native", "maven_native"},
@@ -1812,6 +1848,9 @@ class FastTestManager:
             full = initialize_compile_session(compiler, reuse_workspace=reuse_workspace,
                                              **({"run_operation": run_operation} if run_operation else {}),
                                              **({"probe_refreshed": True} if probe_refreshed else {}))
+            for key in ("workspace_reason", "workspace_slot", "busy_slots"):
+                if key in attempt.compile_details:
+                    attempt.preparation[key] = attempt.compile_details[key]
             attempt.preparation.update(workspace="reopened" if reuse_workspace else "new",
                                        **getattr(compiler, "startup_timings", {}))
             if full.actual_build_kind is not None:
@@ -2424,6 +2463,8 @@ class FastTestManager:
             self._closed = True
             workers = self.workers()
             for worker in workers:
+                worker._closed = True
+                worker._cancel_expiry()
                 if worker._active:
                     worker._active.cancel_requested = True
         settled = [worker._close_worker(effective_deadline) for worker in workers]

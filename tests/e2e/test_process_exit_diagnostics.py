@@ -43,6 +43,14 @@ def abort_after_validated_request(tool, action, run_id=None):
     original(tool, action, run_id)
     import sys
     print('token=private-value', file=sys.stderr, flush=True)
+    print('Windows fatal exception: access violation', file=sys.stderr, flush=True)
+    print('Thread 0x02:', file=sys.stderr, flush=True)
+    for i in range(36):
+        print('  File "waiting.py", line 12 in poll', file=sys.stderr, flush=True)
+    print('Current thread 0x01:', file=sys.stderr, flush=True)
+    print('  File "reader.py", line 20 in read', file=sys.stderr, flush=True)
+    for i in range(18):
+        print('  File "loop.py", line 12 in poll', file=sys.stderr, flush=True)
     print('controlled test exit', file=sys.stderr, flush=True)
     os._exit(37)
 api.trace_operation = abort_after_validated_request
@@ -69,3 +77,5 @@ process_observer.serve_observed()
     assert detail["last_operation"] == {"tool": "java_status", "action": "status"}
     assert "controlled test exit" in detail["stderr_tail"]
     assert "private-value" not in str(detail)
+    assert "reader.py" in detail["fault_frames"][2]
+    assert "reader.py" not in str(detail["stderr_tail"])

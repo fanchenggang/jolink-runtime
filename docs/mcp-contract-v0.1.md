@@ -208,6 +208,14 @@ Session-local `history` and `result` still retain 20 tasks and their details.
 failures and cancellations. `completed_tests` includes single-module runs and
 failed-test reruns that returned test results, including assertion failures.
 Its memory hit rate divides memory hits by tasks with a recorded model.
+The same denominator is used for `model_reuse_rate`, which counts memory and
+disk hits together. `workspaces` distinguishes live, reopened and new compilers.
+A disk model hit can still require a new compiler. Recent records can include
+`workspace_reason`, the selected `workspace_slot`, `busy_slots`, toolchain and
+cache lookup timings, resource refresh counts and timings, and counts of
+changed inputs by change type. Grouped test records retain module timings
+and model decisions without module paths. `group_models` counts them separately
+from top-level test operations.
 Disk reuse, memory reuse and fresh probes have separate medians. Missing
 measurements are excluded. Bootstrap can include initial compilation, so
 the timings should not be added. `phase_ms` records lock wait, compiler and
@@ -225,6 +233,18 @@ and the existing task ID. Use each ID for wait, result or cancel. When multiple
 tasks are active the test status summary includes `active_test_run_ids`.
 Windows uses short workspace roots under `%LOCALAPPDATA%/jl` for application,
 Maven test and Gradle test compilation. Older workspace files are left intact.
+When the first available workspace has a different compiler configuration,
+joLink checks for a compatible free workspace from an earlier concurrent run.
+Fast Test closes an idle compiler after 300 seconds, keeping its on-disk state
+and test history. Set `JOLINK_TEST_IDLE_SECONDS` in the MCP server environment
+to change the interval or use 0 to disable expiry. Application JVMs are unaffected.
+
+For Maven's standard resource goals, the Probe records one-to-one output
+mappings. When only existing resource contents change, Fast Test and launch
+can refresh both the prepared and native copies. Maven still handles changed
+file membership, filtering expressions, custom resource executions and
+ambiguous mappings. A previously saved model without mappings continues to
+work and acquires this information on its next Probe.
 
 An outdated named IDEA SDK may be superseded by an installed JDK matching
 the project's Java level. Explicit JDK paths remain authoritative. Equivalent

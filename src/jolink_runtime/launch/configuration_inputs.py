@@ -78,6 +78,70 @@ def build_configuration_stamps(project, build_system, inputs):
     return configuration_file_stamps(files, gradle=build_system == "gradle")
 
 
+@lru_cache(maxsize=512)
+def _leaf_stamp(path, digest):
+    """Keep reactor coordinates and structure, omit unrelated leaf-local data."""
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        return digest
+    try:
+        project = ET.fromstring(data)
+    except ET.ParseError:
+        return digest
+    if (project.tag.rsplit("}", 1)[-1] != "project"
+            or project.findtext("{*}packaging", "jar").strip() != "jar"
+            or project.find(".//{*}modules") is not None
+            or project.find(".//{*}extensions") is not None):
+        return digest
+    for tag in ("name", "description", "url", "developers", "licenses", "organization",
+                "scm", "issueManagement", "ciManagement", "reporting", "dependencies"):
+        child = project.find("{*}" + tag)
+        if child is not None:
+            project.remove(child)
+    return "leaf:" + hashlib.sha256(ET.tostring(project)).hexdigest()
+
+
+def scope_maven_stamps(stamps, project, modules):
+    # Only after the native Probe has selected the module graph. Its pre/post
+    # race checks still compare complete files, including non-selected modules.
+    if not modules or not all(m.get("module_root") for m in modules):
+        return stamps
+    root = maven_build_root(project)
+    selected = {Path(m["module_root"]) for m in modules} | {Path(project), root}
+    selected.update(Path(p) for m in modules for p in m.get("prepared_artifacts", ()))
+    # Parent POMs (including non-aggregating relativePath parents) and
+    # profile-only modules must retain their full native input observations.
+    direct, parents = set(), set()
+    for directory in selected:
+        try:
+            pom = ET.parse(directory / "pom.xml").getroot()
+        except (OSError, ET.ParseError):
+            return stamps
+        for declaration in pom.findall("./{*}modules/{*}module"):
+            if declaration.text:
+                direct.add((directory / declaration.text.strip()).resolve(strict=False))
+        parent = pom.find("{*}parent")
+        if parent is not None:
+            relative = parent.findtext("{*}relativePath", "../pom.xml").strip()
+            if relative:
+                path = (directory / relative).resolve(strict=False)
+                parents.add(path if path.is_dir() else path.parent)
+    direct.difference_update(parents, selected)
+    for key, digest in stamps.items():
+        path = Path(key)
+        if (path.name == "pom.xml" and path.parent in direct and path.is_relative_to(root)
+                and len(digest) == 64):
+            stamps[key] = _leaf_stamp(path, digest)
+    return stamps
+
+
+def compare_configuration(previous, current):
+    for key, stamp in (previous or {}).items():
+        if isinstance(stamp, str) and stamp.startswith("leaf:") and len(current.get(key, "")) == 64:
+            current[key] = _leaf_stamp(Path(key), current[key])
+    return previous == current
+
+
 def gradle_directory_files(directory):
     """Read gradle/ configuration, not a nested Gradle project's own runtime outputs."""
     for root, dirs, files in os.walk(directory):
@@ -142,6 +206,17 @@ def is_generated_java(path, source_roots):
     )
 
 
+def _content_stamp(path, stat, old):
+    observed = [stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns, stat.st_dev, stat.st_ino]
+    if isinstance(old, dict) and old.get("stat") == observed:
+        return old
+    digest = _named_output_digest(path, tuple(observed))
+    if isinstance(old, dict) and old.get("sha256") == digest:
+        old["stat"] = observed
+        return old
+    return {"stat": observed, "sha256": digest}
+
+
 def preparation_stamps(paths, roots=(), resource_sets=(), named_outputs=(), baseline=None, generated_roots=()):
     """Only read contents for new or restamped outputs in the existing input scan."""
     result = {}
@@ -152,19 +227,7 @@ def preparation_stamps(paths, roots=(), resource_sets=(), named_outputs=(), base
             stat = path.stat()
             name = str(path)
             if S_ISREG(stat.st_mode) and (name in named or is_generated_java(path, generated)):
-                observed = [stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns, stat.st_dev, stat.st_ino]
-                old = (baseline or {}).get(name)
-                if isinstance(old, dict) and old.get("stat") == observed:
-                    result[name] = old
-                else:
-                    digest = _named_output_digest(path, tuple(observed))
-                    if isinstance(old, dict) and old.get("sha256") == digest:
-                        # Only advance the stat hint after verifying identical bytes.
-                        # Large regenerated trees can exceed the digest LRU.
-                        old["stat"] = observed
-                        result[name] = old
-                    else:
-                        result[name] = {"stat": observed, "sha256": digest}
+                result[name] = _content_stamp(path, stat, (baseline or {}).get(name))
             else:
                 result[name] = [stat.st_mtime_ns, stat.st_size] if S_ISREG(stat.st_mode) else "directory"
         except FileNotFoundError:
@@ -176,7 +239,10 @@ def preparation_stamps(paths, roots=(), resource_sets=(), named_outputs=(), base
             stat = path.stat()
             # A generated resource may also be an explicitly observed output.
             # Preserve that content-aware comparison over the broad resource tree.
-            result.setdefault(str(path), [stat.st_mtime_ns, stat.st_size])
+            name = str(path)
+            if name not in result:
+                result[name] = (_content_stamp(path, stat, (baseline or {}).get(name))
+                                if resource.get("prepared") else [stat.st_mtime_ns, stat.st_size])
     return result
 
 

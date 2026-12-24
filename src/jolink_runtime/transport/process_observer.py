@@ -74,6 +74,7 @@ def _observe(child):
     stage = "starting"
     last_at = None
     tail = deque(maxlen=12)
+    fault = []
     last = {}
     closed = False
     server_pid = child.pid
@@ -107,7 +108,17 @@ def _observe(child):
                 pass  # The host may have closed its stderr before the server exits.
             complete = chunk.endswith(b"\n") or len(chunk) < 8192
             if complete and not partial:
-                tail.append(redact_diagnostic_line(chunk.decode("utf-8", "replace").rstrip())[:512])
+                line = redact_diagnostic_line(chunk.decode("utf-8", "replace").rstrip())[:512]
+                tail.append(line)
+                # The end of a faulthandler dump often only shows the idle event
+                # loop. Preserve the actual fault and its current-thread frames.
+                if line.startswith(("Windows fatal exception:", "Fatal Python error:")):
+                    fault[:] = [line]
+                elif fault and line.startswith("Current thread "):
+                    # faulthandler can list other threads before the faulting one.
+                    fault[1:] = [line]
+                elif fault and len(fault) < 32 and line.startswith(("Thread 0x", "  File ")):
+                    fault.append(line)
             elif not partial:
                 tail.append("<long stderr line omitted>")
             partial = not complete
@@ -138,6 +149,7 @@ def _observe(child):
                                               "uptime_ms": round((time.monotonic() - clock) * 1000),
                                               "last_operation_at": last_at,
                                               "exit_code_hex": f"0x{code & 0xffffffff:08X}",
-                                              "last_operation": last, "stderr_tail": list(tail)}),
+                                              "last_operation": last, "stderr_tail": list(tail),
+                                              "fault_frames": fault, "python_version": sys.version.split()[0]}),
         )
     return code if code >= 0 else 128 - code

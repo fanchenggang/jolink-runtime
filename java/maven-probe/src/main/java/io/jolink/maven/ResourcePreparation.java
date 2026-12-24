@@ -28,6 +28,17 @@ final class ResourcePreparation implements AutoCloseable {
     private final Map<Path, Output> outputs = new LinkedHashMap<>();
     private final Map<Path, Map<Path, FileTime>> observed = new LinkedHashMap<>();
     private final List<Resource> resourceSets = new ArrayList<>();
+    // Only advertise the direct mapping of the standard resource goals.
+    // Custom executions and filtering extensions still belong to Maven.
+    static final class MappedResource extends Resource {
+        final String prepared, output;
+        MappedResource(Output target, boolean filtering) {
+            prepared = target.directory.toString();
+            output = target.nativeDirectory.toString();
+            setFiltering(filtering);
+        }
+    }
+
     private String consumer = "";
     void addSelection(Resource selection) { resourceSets.add(selection); }
     void separateConsumerOutputs() {
@@ -64,7 +75,7 @@ final class ResourcePreparation implements AutoCloseable {
         try {
             execution.setConfiguration(configured);
             plugins.executeMojo(session, execution);
-            if (observeInputs) collectInputs(original, evaluator, execution);
+            if (observeInputs) collectInputs(original, evaluator, execution, prepared, destination);
             // A later preparation goal may read the normal Maven output path.
             prepared.publish(false);
         } finally {
@@ -151,7 +162,7 @@ final class ResourcePreparation implements AutoCloseable {
     }
 
     private void collectInputs(Xpp3Dom configuration, PluginParameterExpressionEvaluator evaluator,
-            MojoExecution execution) throws Exception {
+            MojoExecution execution, Output prepared, Path destination) throws Exception {
         if (Boolean.parseBoolean(String.valueOf(value(configuration.getChild("skip"), evaluator)))) return;
         Xpp3Dom configured = configuration.getChild("resources");
         if (configured == null) return;
@@ -175,8 +186,15 @@ final class ResourcePreparation implements AutoCloseable {
         String[] defaultExcludes = defaults ? (String[]) execution.getMojoDescriptor().getPluginDescriptor()
             .getClassRealm().loadClass("org.codehaus.plexus.util.DirectoryScanner")
             .getField("DEFAULTEXCLUDES").get(null) : new String[0];
+        boolean direct = destination.equals(prepared.nativeDirectory) && configured.getChildCount() == 0
+            && ("default-" + execution.getGoal()).equals(execution.getExecutionId())
+            && configuration.getChild("delimiters") == null
+            && configuration.getChild("mavenFilteringHints") == null
+            && configuration.getChild("escapeString") == null
+            && !Boolean.parseBoolean(String.valueOf(value(configuration.getChild("fileNameFiltering"), evaluator)));
         for (Resource resource : resources) {
-            Resource input = new Resource();
+            Resource input = direct && resource.getTargetPath() == null
+                ? new MappedResource(prepared, resource.isFiltering()) : new Resource();
             input.setDirectory(evaluator.alignToBaseDirectory(new File(resource.getDirectory())).getCanonicalPath());
             input.setIncludes(new ArrayList<>(resource.getIncludes()));
             input.setExcludes(new ArrayList<>(resource.getExcludes()));

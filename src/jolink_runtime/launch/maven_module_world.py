@@ -234,7 +234,7 @@ def load_module_worlds(
                 "preparation_named_outputs": list(dict.fromkeys((*snapshot.get("preparationNamedOutputs", []),
                                                                   *snapshot.get("artifactProducts", [])))),
                 "preparation_roots": snapshot.get("preparationRoots", []),
-                "preparation_resource_sets": snapshot.get("preparationResourceSets", []),
+                "preparation_resource_sets": _resource_sets(snapshot),
                 "preparation_executions": snapshot.get("preparationExecutions", []),
                 "post_test_executions": snapshot.get("postTestExecutions", []),
                 "post_test_inputs": snapshot.get("postTestInputs", []),
@@ -318,6 +318,17 @@ def load_module_worlds(
                     settings[field] = [mapped for p in settings[field] if (mapped := views.get(p, p))]
     bind_plugin_inputs(output, modules, target)
     return _consume_prepared_artifacts(modules, target)
+
+
+def _resource_sets(snapshot):
+    sets = snapshot.get("preparationResourceSets", [])
+    standard = {"org.apache.maven.plugins:maven-resources-plugin:" + goal + "@default-" + goal
+                for goal in ("resources", "testResources")}
+    if (snapshot.get("sharedArtifact") or set(snapshot.get("preparationExecutions", ())) - standard
+            or any("prepared" not in item for item in sets)):
+        # A later Mojo or another resource set may transform the copied bytes.
+        return [{k: v for k, v in item.items() if k not in {"prepared", "output", "filtering"}} for item in sets]
+    return sets
 
 
 def _consume_prepared_artifacts(modules, target):

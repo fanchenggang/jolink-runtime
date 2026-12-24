@@ -24,6 +24,17 @@ def _project(path):
     return hashlib.sha256(os.fsencode(name)).hexdigest()
 
 
+def _preparation_metrics(preparation):
+    # Do not persist paths, test names, configuration values or command lines.
+    keys = ("model", "reason", "workspace", "workspace_reason", "workspace_slot", "busy_slots",
+            "probe_ms", "worker_start_ms", "initial_compile_ms", "workspace_ms", "resource_refresh_ms",
+            "resource_refresh_count", "more_changes", "toolchain_ms", "cache_lookup_ms")
+    data = {k: preparation[k] for k in keys if k in preparation}
+    if changes := preparation.get("changed_inputs"):
+        data["changed_inputs"] = dict(Counter(item["change"] for item in changes))
+    return data
+
+
 def record_performance(attempt):
     """Called once per top-level attempt, outside the session lock."""
     result = attempt.result or {}
@@ -40,9 +51,16 @@ def record_performance(attempt):
     for key in ("passed", "tests", "error_code", "javac_ms", "java_ms"):
         if key in result:
             data[key] = result[key]
-    for key in ("probe_ms", "worker_start_ms", "initial_compile_ms", "workspace_ms"):
-        if key in attempt.preparation:
-            data[key] = attempt.preparation[key]
+    details = getattr(attempt, "compile_details", {})
+    for key in ("workspace_reason", "workspace_slot", "busy_slots"):
+        if key in details:
+            data[key] = details[key]
+    data.update(_preparation_metrics(attempt.preparation))
+    if result.get("groups"):
+        data["groups"] = [dict(_preparation_metrics(group.get("preparation", {})),
+                               total_ms=group.get("total_ms")) for group in result["groups"]]
+    if timings := details.get("timing_ms"):
+        data["compiler_timing_ms"] = timings
     try:
         path = _path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -80,11 +98,17 @@ def performance(project_path=None, limit=10):
     completed = [r for r in rows if r["operation"] in {"run", "rerun_failed"} and r["status"] == "completed"]
     models = Counter(r["model"] for r in completed if r["model"])
     count = sum(models.values())
+    workspaces = Counter(r["workspace"] for r in completed if r.get("workspace"))
+    grouped = [group for r in rows for group in r.get("groups", ())]
     return {"ok": True, "retention_limit": _LIMIT, "record_count": len(rows),
             "operations": {name: _summary([r for r in rows if r["operation"] == name])
                            for name in sorted({r["operation"] for r in rows})},
+            "group_models": dict(Counter(g["model"] for g in grouped if g.get("model"))),
             "errors": dict(Counter(r["error_code"] for r in rows if r.get("error_code"))),
             "completed_tests": {**_summary(completed),
+                "workspaces": dict(workspaces),
+                "resource_refreshes": sum(r.get("resource_refresh_count", 0) for r in completed),
+                "model_reuse_rate": round((models["memory"] + models["disk"]) / count, 4) if count else None,
                 "memory_hit_rate": round(models["memory"] / count, 4) if count else None,
                 "by_model": {m: _summary([r for r in completed if r["model"] == m]) for m in models},
                 "probe_reasons": dict(Counter(r["reason"] for r in completed if r["model"] == "probe" and r["reason"]))},

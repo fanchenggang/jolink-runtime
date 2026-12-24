@@ -116,8 +116,12 @@ class ProbeConfiguration:
             *(Path(path) for item in native for path in item.get("configurationStamps", {})))))
         facts = observation.probe_facts(model, model.modules if modules is None else modules,
                                         native[0] if native else {}, self.build_system)
+        stamps = self.finish(inputs, native=native)
+        if self.build_system == "maven":
+            from .configuration_inputs import scope_maven_stamps
+            scope_maven_stamps(stamps, self.project, model.modules if modules is None else modules)
         return replace(model, configuration_inputs=inputs, compile_environment=facts,
-                       configuration_stamps=self.finish(inputs, native=native))
+                       configuration_stamps=stamps)
 
 
 def recorded_probe_inputs(cache_path, key, schema):
