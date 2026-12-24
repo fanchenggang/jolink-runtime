@@ -51,7 +51,7 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
 )
 public final class ExportBuildWorldMojo extends AbstractMojo {
     private static final String SCHEMA = "jolink.maven-build-world-probe.v2";
-    private static final String PROBE_VERSION = "0.1.0-fasttest69-fork2";
+    private static final String PROBE_VERSION = "0.1.0-fasttest105-fork1";
     private static final String IMPLEMENTATION_ID_RESOURCE =
         "/META-INF/jolink/probe-implementation-id.txt";
     private static final String PROCESSOR_SERVICE =
@@ -249,9 +249,10 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         out.append('{');
         field(out, "schema", SCHEMA, false);
         field(out, "probeVersion", PROBE_VERSION, true);
+        field(out, "mavenJavaHome", System.getProperty("java.home"), true);
+        field(out, "mavenJavaVersion", System.getProperty("java.version"), true);
         field(out, "defaultSourceEncoding", java.nio.charset.Charset.defaultCharset().name(), true);
         field(out, "probeImplementationId", implementationId(), true);
-        configurationSnapshot.appendTo(out);
         out.append(",\"project\":{");
         field(out, "groupId", project.getGroupId(), false);
         field(out, "artifactId", project.getArtifactId(), true);
@@ -269,6 +270,8 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         field(out, "testCompilerConfiguration", compilerExecutions.test.configuration.toString(), true);
         field(out, "compilerExecutable", compilerExecutions.main.executable, true);
         field(out, "testCompilerExecutable", compilerExecutions.test.executable, true);
+        field(out, "compilerJdkSource", compilerExecutions.main.jdkSource, true);
+        field(out, "testCompilerJdkSource", compilerExecutions.test.jdkSource, true);
         field(out, "generatedSourceOutputDirectory", compilerExecutions.main.generatedSourceDirectory == null
             ? null : canonical(compilerExecutions.main.generatedSourceDirectory), true);
         field(out, "generatedTestSourceOutputDirectory", compilerExecutions.test.generatedSourceDirectory == null
@@ -456,7 +459,8 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
         out.append(",\"executions\":");
         TestRuntimeConfiguration.appendExecutions(out, project, session, buildPluginManager, executionPlans,
                 compilerExecutions.main.moduleName != null || compilerExecutions.test.moduleName != null,
-                artifactResolver, processorRepositorySession == null ? session.getRepositorySession() : processorRepositorySession);
+                artifactResolver, processorRepositorySession == null ? session.getRepositorySession() : processorRepositorySession,
+                configurationSnapshot);
         field(
             out,
             "runnerSupportSelectedVersion",
@@ -488,6 +492,7 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
             true
         );
         out.append('}');
+        configurationSnapshot.appendTo(out);
         out.append(",\"reactorProjects\":[");
         List<MavenProject> projects = session.getProjects();
         if (projects == null) {
@@ -837,7 +842,7 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
             );
         }
         if (explicitPathCount > 0) {
-            List<String> resolvedProcessorPath = ProcessorPathResolver.resolve(project, artifactResolver,
+            List<String> resolvedProcessorPath = RuntimePathResolver.processors(project, artifactResolver,
                     processorRepositorySession == null ? session.getRepositorySession() : processorRepositorySession,
                     explicitPaths, Boolean.parseBoolean(childValue(configuration, "annotationProcessorPathsUseDepMgmt")));
             List<String> artifacts = new ArrayList<>();
@@ -1035,9 +1040,10 @@ public final class ExportBuildWorldMojo extends AbstractMojo {
     }
 
     private static String processingMode(String proc) {
-        if (proc == null || proc.isEmpty() || "full".equalsIgnoreCase(proc)) {
+        if (proc == null || proc.isEmpty()) {
             return "DEFAULT";
         }
+        if ("full".equalsIgnoreCase(proc)) return "FULL";
         if ("none".equalsIgnoreCase(proc)) {
             return "NONE";
         }

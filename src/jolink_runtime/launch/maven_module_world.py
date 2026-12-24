@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import replace
 from pathlib import Path
 
-from .jdt_compile_session import select_target_system_home
+from .jdt_compile_session import resolve_compile_platform, select_target_system_home
 from .maven import MavenBuildSystemAdapter
 from .maven_probe import MavenProbeError
 from .maven_reactor_plugins import bind_plugin_inputs
@@ -18,7 +18,6 @@ from .maven_compile_scope import (
 )
 from .processor_path import jdt_processor_paths, processor_path, processor_settings
 from .module_configuration import module_configuration, unrepresented_patches
-from .lombok_capabilities import native_lombok_reason
 from .maven_compiler_policy import native_compiler_required
 from .toolchain import JavaToolchainCandidate
 
@@ -52,21 +51,23 @@ def preparation_warnings(steps) -> tuple[str, ...]:
             + ". Run the native build for these steps.",)
 
 
-def _platform_home(build_jdk, compiler, mixed_target=None):
+def _compile_platform(compiler_jdk, compiler, mixed_target=None):
     # Maven owns the legacy platform; no Java 6 installation is needed to
     # compile or run Java 6 bytecode with the project's selected JDK 8.
-    if mixed_target:
-        if (build_jdk.major_version or 0) >= mixed_target:
-            return build_jdk.home
-        return select_target_system_home((build_jdk.home,), mixed_target)
-    if compiler["native_legacy"]:
-        return build_jdk.home
-    return select_target_system_home((build_jdk.home,), compiler["target_level"])
+    if mixed_target or compiler["native_legacy"]:
+        return compiler_jdk.home, None
+    return resolve_compile_platform(
+        compiler_jdk.home,
+        compiler_major=compiler_jdk.major_version,
+        target_level=compiler["target_level"],
+        release_level=compiler["release_level"],
+    )
 
 
-def _requires_native_compiler(compiler, profile, configurations, home, jpms):
+def _requires_native_compiler(compiler, profile, configurations, home, jpms, *, release_level=None):
     return compiler["native_legacy"] or native_compiler_required(
-        configurations, profile, level=compiler["target_level"], java_home=home, jpms=jpms
+        configurations, profile, level=compiler["target_level"], java_home=home, jpms=jpms,
+        release_level=release_level,
     )
 
 
@@ -154,7 +155,7 @@ def load_module_worlds(
             raise MavenProbeError("MAVEN_COMPILER_ARGUMENT_UNSUPPORTED", "External --patch-module inputs are not mapped to the JDT project.")
         minimum_heap, maximum_heap = maven._structured_compiler_heap(configurations)
         mixed_target = snapshot.get("compilerHighestTarget")
-        target_home = _platform_home(main_jdk, compiler, mixed_target)
+        target_home, main_release = _compile_platform(main_jdk, compiler, mixed_target)
         classpath = []
         for raw in snapshot["compileClasspathElements"]:
             path = str(Path(raw))
@@ -163,9 +164,8 @@ def load_module_worlds(
             if path in local_outputs or maven._jdt_dependency_facts(Path(path))[0]:
                 classpath.append(path)
         processing = snapshot["annotationProcessing"]
-        factories, lombok = jdt_processor_paths(processing, processor_path(processing, local_outputs=local_outputs),
-                                                local_outputs=local_outputs)
-        lombok_reason = native_lombok_reason(lombok)
+        paths = processor_path(processing, local_outputs=local_outputs, compiler_major=main_jdk.major_version)
+        factories, lombok = jdt_processor_paths(processing, paths, local_outputs=local_outputs)
         replacements = tuple(Path(p) for p in snapshot.get("preparedSourceFiles", {}))
         def source_root(path):
             return Path(path).is_dir() or any(p.is_relative_to(path) for p in replacements)
@@ -207,10 +207,15 @@ def load_module_worlds(
                 "resource_roots": snapshot.get("preparedResourceDirectories", snapshot["resourceDirectories"]),
                 "test_resource_roots": snapshot.get("preparedTestResourceDirectories", snapshot.get("testResourceDirectories", [])),
                 "source_level": compiler["source_level"],
+                "target_level": mixed_target or compiler["target_level"],
+                "release_level": main_release,
                 # Native javac also uses registered non-directory roots (e.g.
                 # source archives) for SOURCE_PATH. Keep that order separately
                 # from the directories whose Java files JDT mirrors.
                 "processor_source_roots": list(snapshot["compileSourceRoots"]),
+                # Maven prepares resources in CLASS_OUTPUT. Use the filtered
+                # per-scope copy, not unfiltered sources or old javac classes.
+                "processor_output_roots": snapshot.get("preparedResourceDirectories", []) if factories else [],
                 "generated_source_directory": snapshot.get("generatedSourceOutputDirectory"),
                 "skipped_compiler_checks": sorted(set(profile.skipped_checks).union(snapshot.get("compilerWarningPolicies", ()))),
                 "source_encoding": maven._source_encoding(main_scope),
@@ -218,6 +223,9 @@ def load_module_worlds(
                 "worker_max_heap_mb": max(profile.worker_max_heap_mb, maximum_heap),
                 "target_java_home": str(target_home),
                 "compiler_java_home": str(main_jdk.home) if not custom else None,
+                "compiler_jdk_source": snapshot.get("compilerJdkSource"),
+                "compiler_jdk_major": main_jdk.compiler_major_version if not custom else None,
+                "declared_release": compiler["release_level"],
                 "method_parameters": compiler_parameters(main_scope),
                 "processor_entries": [str(path) for path in factories],
                 "lombok_entries": [str(path) for path in lombok],
@@ -249,13 +257,10 @@ def load_module_worlds(
         )
         if (custom or snapshot.get("nativeArtifactCompile") or any(str(path) in local_outputs for path in factories)
                 or snapshot.get("compilerNativeSourcePasses") or _requires_native_compiler(
-                    compiler, profile, configurations, target_home, main_jpms)
-                or lombok_reason
+                    compiler, profile, configurations, target_home, main_jpms, release_level=main_release)
                 or any(p.is_relative_to(r) for p in replacements for r in snapshot["compileSourceRoots"])):
             modules[-1]["native_main_compile"] = True
             modules[-1]["target_level"] = mixed_target or compiler["target_level"]
-        if lombok_reason:
-            modules[-1]["native_compiler_reasons"] = [lombok_reason]
         main_patterns = compiler_source_patterns(main_scope)
         if main_patterns:
             modules[-1]["source_patterns"] = main_patterns
@@ -268,32 +273,34 @@ def load_module_worlds(
             test_configs = maven._compiler_configurations(maven._find_build_plugin(scoped, "maven-compiler-plugin"))
             test_profile = maven._compiler_argument_profile(test_configs)
             test_profile, views = _reactor_test_profile(test_profile, snapshot, snapshots)
-            test_home = _platform_home(test_jdk, test_model, snapshot.get("testCompilerHighestTarget"))
+            test_home, test_release = _compile_platform(test_jdk, test_model, snapshot.get("testCompilerHighestTarget"))
             test_jpms = snapshot.get("jpms", {}).get("test", {})
             if (custom_test or snapshot.get("testCompilerNativeSourcePasses") or _requires_native_compiler(
-                    test_model, test_profile, test_configs, test_home, test_jpms)
+                    test_model, test_profile, test_configs, test_home, test_jpms, release_level=test_release)
                     or any(p.is_relative_to(r) for p in replacements for r in snapshot["testCompileSourceRoots"])):
                 modules[-1]["native_test_compile"] = True
             if unrepresented_patches(test_profile, allowed_patches, directory):
                 raise MavenProbeError("MAVEN_COMPILER_ARGUMENT_UNSUPPORTED", "External test --patch-module inputs are not mapped to the JDT project.")
             processing = snapshot["testAnnotationProcessing"]
-            factories, lombok = jdt_processor_paths(
-                processing, processor_path(processing, local_outputs=local_outputs), local_outputs=local_outputs
-            )
+            paths = processor_path(processing, local_outputs=local_outputs, compiler_major=test_jdk.major_version)
+            factories, lombok = jdt_processor_paths(processing, paths, local_outputs=local_outputs)
             if any(str(path) in local_outputs for path in factories):
                 modules[-1]["native_test_compile"] = True
-            if reason := native_lombok_reason(lombok):
-                modules[-1]["native_test_compile"] = True
-                modules[-1].setdefault("native_compiler_reasons", []).append(reason)
             modules[-1]["test_compiler"] = {
                 **module_configuration(test_jpms, test_profile, basedir=directory),
                 "skipped_compiler_checks": sorted(set(test_profile.skipped_checks).union(snapshot.get("testCompilerWarningPolicies", ()))),
                 "source_level": test_model["source_level"],
+                "target_level": snapshot.get("testCompilerHighestTarget") or test_model["target_level"],
+                "release_level": test_release,
                 "processor_source_roots": list(snapshot["testCompileSourceRoots"]),
+                "processor_output_roots": snapshot.get("preparedTestResourceDirectories", []) if factories else [],
                 "generated_source_directory": snapshot.get("generatedTestSourceOutputDirectory"),
                 "source_encoding": maven._source_encoding(scoped),
                 "target_java_home": str(test_home),
                 "compiler_java_home": str(test_jdk.home) if not custom_test else None,
+                "compiler_jdk_source": snapshot.get("testCompilerJdkSource"),
+                "compiler_jdk_major": test_jdk.compiler_major_version if not custom_test else None,
+                "declared_release": test_model["release_level"],
                 "method_parameters": compiler_parameters(scoped),
                 "processor_entries": [str(path) for path in factories],
                 "lombok_entries": [str(path) for path in lombok],

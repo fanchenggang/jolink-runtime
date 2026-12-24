@@ -8,6 +8,7 @@ from typing import Any
 
 from ..core.models import RuntimeAction, RuntimeResult
 from ..adapters.java.jdwp_client import JDWPCommandOutcomeUnknown, JDWPCommandRejected
+from . import compile_observation as observation
 from .jdt_compile_session import JdtCompileError
 from .compiler_profile import compiler_check_warnings
 from .project_session import JavaProjectSession, ProjectSessionError, ReloadStage
@@ -116,6 +117,8 @@ class JdtReloadService:
     def apply(self, runtime, compiler, prepared, session, attempt, sources,
               *, restart=False, action=None, attempt_id=None):
         runtime_changed = False
+        if getattr(session, "compile_details", None):
+            session.compile_details = observation.reused_session(session.compile_details)
         if restart:
             refreshed, runtime_changed = JdtLaunchService().refresh_model(runtime, prepared, session, attempt_id)
             if refreshed is None:
@@ -139,7 +142,8 @@ class JdtReloadService:
         session.transition_reload(ReloadStage.COMPILING)
         started = time.monotonic()
         try:
-            result = compiler.compile(sources)
+            with observation.observe(getattr(session, "compile_details", None)):
+                result = compiler.compile(sources)
             post = getattr(session, "maven_post", None)
             if post:
                 context = runtime._launch_controller.preparation_context(attempt_id)
@@ -235,12 +239,13 @@ class JdtReloadService:
             if reason:
                 return replace_process(reason)
         except JDWPCommandRejected as error:
-            timing["jdwp_error_code"] = error.code
+            timing.update(error.details)
             return replace_process("HOT_SWAP_REJECTED")
-        except JDWPCommandOutcomeUnknown:
+        except JDWPCommandOutcomeUnknown as error:
             runtime._runtime_overlay_state = "unknown"
             return RuntimeResult(ok=False, error="The JVM did not confirm HotSwap.", data={
                 **timing, "error_code": "HOT_SWAP_OUTCOME_UNKNOWN", "applied": None,
+                "retryable": False, "cause_type": error.cause_type,
                 "suggested_next_step": "Call restart with hotswap=false to establish the application's code state.",
             })
         apply_ms = round((time.monotonic() - started) * 1000, 1)

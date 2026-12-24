@@ -129,7 +129,7 @@ class CompilerArgumentProfile:
                   ("warnings_as_errors", "-Werror"), ("fail_on_warning", "failOnWarning"))
         return tuple(label for category, label in checks if category in categories)
 
-    def native_reason(self, level=None, java_home=None, jpms=None) -> str | None:
+    def native_reason(self, level=None, java_home=None, jpms=None, *, release_level=None) -> str | None:
         if self.unresolved_arguments:
             return "UNMAPPED_COMPILER_ARGUMENT"
         if self.enable_preview:
@@ -138,11 +138,19 @@ class CompilerArgumentProfile:
                 return "JAVAC_PREVIEW_LEVEL"
         if self.add_modules:
             jpms = jpms or {}
-            if (not level or level < 9 or not java_home or self.patch_modules
+            effective = release_level if release_level is not None else level
+            if (not effective or effective < 9 or not java_home or self.patch_modules
                     or jpms.get("moduleName") or jpms.get("patchModule")):
                 return "JAVAC_MODULE_RESOLUTION"
             # A JDT limit-modules entry silently discards nonexistent names.
             # Only translate known system roots, never aggregators or module-path artifacts.
+            if release_level is not None:
+                from .jdt_compile_session import ct_sym_modules
+                modules = ct_sym_modules(Path(java_home), int(release_level))
+                if modules is not None:
+                    if not set(self.add_modules).issubset(modules):
+                        return "JAVAC_MODULE_RESOLUTION"
+                    return None
             try:
                 release = (Path(java_home) / "release").read_text(encoding="utf-8")
             except OSError:
@@ -211,6 +219,8 @@ def classify_compiler_arguments(
     modules = []
     preview = False
     skipped = _skipped_check_arguments(arguments)
+    has_plugin = any(i not in skipped and str(item).strip().startswith("-Xplugin:")
+                     for i, item in enumerate(arguments))
     index = 0
     while index < len(arguments):
         raw = arguments[index]
@@ -251,6 +261,18 @@ def classify_compiler_arguments(
             decisions.append(
                 CompilerArgumentDecision(argument, "SKIPPED_FOR_JDT", "javac_check")
             )
+            index += 1
+            continue
+        # These options change javac's scheduling / use of ct.sym. A normal
+        # JavaBuilder compile can try its configured platform directly; keep
+        # the original arguments for a cold native retry. Do not generalize
+        # this to arbitrary -XD options or extensions that depend on ordering.
+        if not has_plugin and argument in {
+            "-XDcompilePolicy=simple", "-XDcompilePolicy=byfile", "-XDcompilePolicy=bytodo",
+            "-XDignore.symbol.file",
+        }:
+            category = "platform_symbols" if argument == "-XDignore.symbol.file" else "compile_order"
+            decisions.append(CompilerArgumentDecision(argument, "JDT_FIRST", category))
             index += 1
             continue
         if argument.startswith("-A") and len(argument) > 2:

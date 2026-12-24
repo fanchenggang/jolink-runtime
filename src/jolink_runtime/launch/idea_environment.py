@@ -30,6 +30,7 @@ class IdeaBuildPreferences:
         default_factory=dict,
         repr=False,
     )
+    build_jdk_source: str | None = None
 
     def redacted_summary(self) -> dict[str, object]:
         return {
@@ -56,8 +57,13 @@ class IdeaBuildPreferences:
         }
 
     def cache_values(self) -> dict[str, object]:
+        from .toolchain import JavaToolchainResolver
+
         values = self.redacted_summary()
+        values["build_jdk"] = JavaToolchainResolver().build_choice(self)
         values.pop("warnings", None)
+        # An annotation processor that failed to load in one Worker may run in another.
+        values["worker_java_home"] = os.environ.get("JOLINK_WORKER_JAVA_HOME") or None
         values["jdk_homes_by_name"] = {
             name: [str(path) for path in paths]
             for name, paths in self.jdk_homes_by_name.items()
@@ -73,6 +79,11 @@ def build_preferences_key(values: Mapping[str, Any] | None, build_system: str) -
         for name in ("custom_maven_home", "user_settings_file", "local_repository"):
             key[name] = values.get(name)
         key["active_profiles"] = list(values.get("active_profiles") or ())
+    key["worker_java_home"] = values.get("worker_java_home")
+    if choice := values.get("build_jdk"):
+        # The same installation can move between JAVA_HOME, PATH and an explicit choice.
+        key["build_jdk"] = {k: v for k, v in choice.items() if k != "source"}
+        return key
     # Mirrors JavaToolchainResolver: project SDK is a build choice only when
     # the build runner uses it, explicitly or as the default reference.
     reference = values.get("maven_runner_jdk_name")
@@ -88,6 +99,13 @@ def same_build_preferences(saved, current, system, project, selected_home):
     old = build_preferences_key(saved, system)
     new = build_preferences_key(current, system)
     if old == new:
+        # A project language-level override can supersede the default SDK.
+        # When the caller switches aliases, compare with the JDK actually selected.
+        if selected_home and old.get("build_jdk") and any(
+            (saved or {}).get(k) != (current or {}).get(k)
+            for k in ("maven_runner_jdk_name", "project_jdk_name")
+        ):
+            return old["build_jdk"]["home"] == os.path.normcase(str(selected_home))
         return True
     if not selected_home or not current:
         return False

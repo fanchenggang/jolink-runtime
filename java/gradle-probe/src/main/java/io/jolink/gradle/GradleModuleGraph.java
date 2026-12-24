@@ -22,16 +22,16 @@ final class GradleModuleGraph {
     final Map<String, Map<String, String>> artifacts = new LinkedHashMap<>();
     final Map<Project, Set<SourceSet>> scopes = new LinkedHashMap<>();
     final SourceSet entry;
-    final JavaExec launch;
+    JavaExec launch;
+    final CompilationStages stages = new CompilationStages();
     final Map<SourceSet, Jar> selectedJars = new LinkedHashMap<>();
     final Set<String> includedRoots = new LinkedHashSet<>();
 
-    GradleModuleGraph(Project target, SourceSet entry, TestSelection tests) throws IOException {
+    GradleModuleGraph(Project target, SourceSet entry, TestSelection tests, String mainClass) throws IOException {
         this.entry = entry;
         List<Map.Entry<Project, SourceSet>> pending = new ArrayList<>();
         if (!CompositeProjects.buildPath(target).isEmpty()) includedRoots.add(target.getRootDir().getCanonicalPath());
         select(target, entry, pending);
-        launch = tests == null ? CompositeProjects.read(target, () -> ModuleConfiguration.launchTask(target, this)) : null;
         if (tests != null) select(target, tests.sources, pending);
         for (int i = 0; i < pending.size(); i++) {
             Project project = pending.get(i).getKey();
@@ -69,13 +69,31 @@ final class GradleModuleGraph {
                     }
                 }
                 Task compiler = project.getTasks().getByName(source.getCompileJavaTaskName());
-                if (compiler instanceof JavaCompile)
+                if (compiler instanceof JavaCompile) {
                     selectSourceOutputs(((JavaCompile) compiler).getClasspath(), compiler, pending);
-                selectSourceOutputs(source.getRuntimeClasspath(), compiler, pending);
+                    FileCollection processors = ((JavaCompile) compiler).getOptions().getAnnotationProcessorPath();
+                    if (processors != null) selectSourceOutputs(processors, compiler, pending, true);
+                    stages.discover((JavaCompile) compiler, source, task -> {
+                        Project owner = task.getProject();
+                        CompositeProjects.read(owner, () -> {
+                            for (SourceSet set : owner.getExtensions().getByType(SourceSetContainer.class))
+                                if (set.getCompileJavaTaskName().equals(task.getName())) select(owner, set, pending);
+                            return null;
+                        });
+                    });
+                }
+                // The test task owns the runtime path. main.runtimeClasspath
+                // may contain additional application-only generated variants.
+                if (tests == null)
+                    selectSourceOutputs(source.getRuntimeClasspath(), compiler, pending);
                 if (tests != null && source == tests.sources)
                     selectSourceOutputs(tests.task.getClasspath(), tests.task, pending);
-                if (launch != null && source == entry)
-                    selectSourceOutputs(launch.getClasspath(), launch, pending);
+                if (tests == null && source == entry) {
+                    // Discover source producers first; an unrelated JavaExec
+                    // must not pull its configurations into this graph.
+                    launch = ModuleConfiguration.launchTask(project, this, mainClass);
+                    if (launch != null) selectSourceOutputs(launch.getClasspath(), launch, pending);
+                }
                 return null;
             });
         }
@@ -86,6 +104,11 @@ final class GradleModuleGraph {
     // actual selected paths so an unrelated task does not pull in a SourceSet.
     private void selectSourceOutputs(FileCollection files, Task consumer,
                                     List<Map.Entry<Project, SourceSet>> pending) {
+        selectSourceOutputs(files, consumer, pending, false);
+    }
+
+    private void selectSourceOutputs(FileCollection files, Task consumer,
+                                    List<Map.Entry<Project, SourceSet>> pending, boolean processorPath) {
         Set<File> selected = files.getFiles();
         for (Task task : files.getBuildDependencies().getDependencies(consumer)) {
             Project owner = task.getProject();
@@ -99,8 +122,10 @@ final class GradleModuleGraph {
                         if (!Collections.disjoint(selected, set.getOutput().getClassesDirs().getFiles()))
                             select(owner, set, pending);
                     } else if (task instanceof Jar && set.getJarTaskName().equals(task.getName())) {
-                        File file = ((Jar) task).getArchiveFile().get().getAsFile();
+                        File file = JavaTaskCompatibility.archive((Jar) task);
                         if (selected.contains(file)) {
+                            // Processor discovery reads the actual service descriptor in the JAR.
+                            if (processorPath) selectedJars.put(set, (Jar) task);
                             remember(owner, set, file, outputKind(owner, set, file));
                             select(owner, set, pending);
                         }
@@ -121,8 +146,14 @@ final class GradleModuleGraph {
 
     private void select(Project p, SourceSet s, List<Map.Entry<Project, SourceSet>> pending) {
         projects.putIfAbsent(p.getRootDir().getAbsolutePath() + "\0" + p.getPath(), p);
-        if (scopes.computeIfAbsent(p, ignored -> new LinkedHashSet<>()).add(s))
+        if (scopes.computeIfAbsent(p, ignored -> new LinkedHashSet<>()).add(s)) {
+            CompositeProjects.read(p, () -> {
+                for (File dir : s.getOutput().getClassesDirs())
+                    stages.classDirectories.add(dir.getCanonicalPath());
+                return null;
+            });
             pending.add(new AbstractMap.SimpleImmutableEntry<>(p, s));
+        }
     }
 
     void runtimeArtifacts(Collection<String> paths) throws IOException {
@@ -154,7 +185,7 @@ final class GradleModuleGraph {
         if (s.getOutput().getDirs().getFiles().contains(file)) return "extra";
         if (file.equals(s.getOutput().getResourcesDir())) return "resources";
         Task jar = p.getTasks().findByName(s.getJarTaskName());
-        if (jar instanceof Jar && file.equals(((Jar) jar).getArchiveFile().get().getAsFile())) {
+        if (jar instanceof Jar && file.equals(JavaTaskCompatibility.archive((Jar) jar))) {
             // If javac writes a versioned descriptor, the ordinary classes
             // root cannot substitute for the resolved multi-release JAR.
             Task compiler = p.getTasks().getByName(s.getCompileJavaTaskName());

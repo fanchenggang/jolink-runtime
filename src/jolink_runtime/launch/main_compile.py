@@ -3,7 +3,7 @@
 from dataclasses import replace
 from pathlib import Path
 
-from .gradle_backend import verify_gradle_backend
+from .compiler_backend import verify_backend
 from .jdt_compilation import accept_compile_session, open_compile_session
 from .jdt_compile_session import JdtCompileError
 from .jdt_launch_service import JdtLaunchService
@@ -57,12 +57,12 @@ def prepare_main(manager, attempt):
         attempt.preparation["model"] = "disk" if prepared.probe_cache_reused else "probe"
 
         def start(model):
-            active = (prepared if model is prepared.gradle_model
-                      else pipeline.native_gradle_launch(prepared, model))
+            active = (prepared if model is prepared.backend_model
+                      else pipeline.native_launch(prepared, model))
             return _open_main(manager, attempt, context, pipeline, request, active)
 
-        if prepared.gradle_model is not None:
-            return verify_gradle_backend(prepared.gradle_model, start, context.check_cancelled)
+        if prepared.backend_model is not None:
+            return verify_backend(prepared.backend_model, start, context.check_cancelled)
         return start(None)
     except BaseException:
         pipeline.cleanup_attempt_directory(directory)
@@ -101,7 +101,7 @@ def _open_main(manager, attempt, context, pipeline, request, prepared):
             runner_environment=JavaToolchainResolver.maven_environment(prepared.runtime_jdk),
             runner_jvm_arguments=(), compiler=compiler, runtime_classpath=runtime.classpath,
             upstream_source_roots=(), runner_support_provenance={}, session_root=workspace.root,
-            workspace_lease=workspace, main_preparation=replace(prepared, gradle_model=None),
+            workspace_lease=workspace, main_preparation=replace(prepared, backend_model=None),
             main_request=request, main_post=post, skipped_compiler_checks=plan.skipped_compiler_checks,
             skipped_build_steps=plan.skipped_build_steps)
 

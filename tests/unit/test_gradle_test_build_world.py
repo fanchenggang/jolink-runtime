@@ -225,7 +225,7 @@ def test_auxiliary_source_set_keeps_its_compiler_and_artifact_owner(tmp_path, sc
     assert auxiliary["method_parameters"] and not target["method_parameters"]
     assert auxiliary["source_patterns"]["excludes"] == ["**/Ignore.java"]
     assert "test_output_directory" not in auxiliary
-    previous = {"key": remember_choice(model, "jdk", None)["gradleSelection"], "backend": "jdt"}
+    previous = {"key": remember_choice(model, "jdk", None)["selectionKey"], "backend": "jdt"}
     compile_messages["sourceExcludes"] = []
     assert "verifiedBackend" not in remember_choice(model, "jdk", previous)
 
@@ -309,6 +309,45 @@ def test_gradle_compile_action_uses_only_selected_scopes_and_preserves_inputs(tm
 
 
 @pytest.mark.parametrize("scope", ["runtime", "test"])
+def test_gradle_argument_inputs_refresh_only_selected_scopes(tmp_path, scope):
+    from jolink_runtime.launch.gradle_module_world import module_world
+
+    project, model = _model(tmp_path)
+    model["main"]["runtimeClasspath"] = model["compileJava"]["classpath"]
+    module = {"projectDirectory": str(project)}
+    inputs = set()
+    for name, task in (("main", "compileJava"), ("test", "compileTestJava")):
+        if scope == "runtime" and name == "test":
+            continue
+        path = str(project / name / "parameter mode")
+        inputs.add(path)
+        module[name] = dict(model[name], classesTask=f":{name}Classes", languageRoots=model[name]["javaSourceDirectories"])
+        module[task] = dict(model[task], compilerArgsPrivate=["-parameters"],
+                            compilerArgumentInputs={"extraInputFiles": [path], "extraInputTrees": [
+                                {"directory": str(project / name), "includes": ["**/*.args"]}]})
+    model.update(projectDirectory=str(project), rootDirectory=str(project), exportScope=scope, modules=[module])
+    _, target, _ = module_world(model)
+    assert "native_compile" not in target and target["method_parameters"]
+    assert set(target["preparation_inputs"]) == inputs
+    assert {tree["directory"] for tree in target["preparation_resource_sets"]} == {str(Path(p).parent) for p in inputs}
+    # Provider values produced by another task must not be pinned prematurely.
+    module["compileJava"]["fileBackedCompilerArguments"] = True
+    assert module_world(model)[1]["native_compiler_reasons"] == ["DYNAMIC_COMPILER_INPUT"]
+
+
+def test_processor_temporary_outputs_are_distinct_from_file_inputs(tmp_path):
+    from jolink_runtime.launch.gradle_module_world import _compiler_settings
+
+    root, model = _model(tmp_path)
+    state, source = str(root / "taskTmp" / "cache.txt"), str(root / "data.txt")
+    task = dict(model["compileJava"], compilerArgsPrivate=[f"-Astate={state}", f"-Ainput={source}"],
+                processorTemporaryOutputs={state: "cache.txt"})
+    options = _compiler_settings(task)
+    assert options["processor_options"] == {"state": state, "input": source}
+    assert options["processor_cache_files"] == {"state": "cache.txt"}
+
+
+@pytest.mark.parametrize("scope", ["runtime", "test"])
 @pytest.mark.parametrize("backend", ["jdt", "gradle_native"])
 def test_preparation_tracks_source_resources_not_native_copies(tmp_path, scope, backend):
     from jolink_runtime.launch.gradle_module_world import module_world
@@ -328,9 +367,15 @@ def test_preparation_tracks_source_resources_not_native_copies(tmp_path, scope, 
                             languageRoots=model[name]["javaSourceDirectories"],
                             resourceDirectories=[str(source)], preparedResourceDirectories=[str(output)],
                             resourcePreparationInputs=[str(source), str(output)])
+        # A Copy task may share a language compiler's classes directory.
+        classes = Path(model[task]["destinationDirectory"])
+        other = classes.with_name(name + "-other")
+        module[name]["classesDirectories"].append(str(other))
+        outputs.update((str(classes), str(other)))
         module[task] = dict(model[task], sourcePreparation={
-            "extraInputFiles": [str(output), str(output / "value.txt")],
-            "extraInputTrees": [{"directory": str(source)}, {"directory": str(output / "subdir")}],
+            "extraInputFiles": [str(output), str(output / "value.txt"), str(classes), str(other)],
+            "extraInputTrees": [{"directory": str(source)}, {"directory": str(output / "subdir")},
+                                {"directory": str(classes / "subdir")}, {"directory": str(other / "subdir")}],
         })
     model["main"]["runtimeClasspath"] = model["compileJava"]["classpath"]
     model.update(projectDirectory=str(project), rootDirectory=str(project), exportScope=scope,
@@ -401,6 +446,8 @@ def test_gradle_runtime_configuration_keeps_removals_and_allows_new_working_dire
     assert world.test_working_directory == project / "not-yet-created"
     assert not world.test_working_directory.exists()
     assert world.runner_environment == runtime["environmentOverridesPrivate"]
+    assert "REMOVE" not in world.configuration_environment_names
+    assert {"VALUE", "EMPTY"} <= set(world.configuration_environment_names)
     assert world.test_jvm_arguments == ("-da",)
 
 

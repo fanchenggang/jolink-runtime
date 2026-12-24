@@ -25,6 +25,7 @@ from .compiler_profile import (
     parse_maven_memory_megabytes,
 )
 from .idea_environment import IdeaBuildPreferences
+from .maven_cli import maven_command, maven_offline
 from .toolchain import (
     JavaToolchainCandidate,
     JavaToolchainResolver,
@@ -312,27 +313,7 @@ class MavenBuildSystemAdapter:
         self,
         execution: MavenExecutionPlan,
     ) -> BuildOperationSpec:
-        arguments: list[str] = [
-            *execution.maven.argv_prefix,
-            "--batch-mode",
-            "--fail-fast",
-            "-Dstyle.color=never",
-            "-f",
-            str(execution.workspace.root_pom),
-        ]
-        preferences = execution.preferences
-        if preferences.user_settings_file is not None:
-            arguments.extend(
-                ["-s", str(preferences.user_settings_file)]
-            )
-        if preferences.local_repository is not None:
-            arguments.append(
-                f"-Dmaven.repo.local={preferences.local_repository}"
-            )
-        if preferences.active_profiles:
-            arguments.extend(
-                ["-P", ",".join(preferences.active_profiles)]
-            )
+        arguments = self._base_maven_arguments(execution)
         if execution.module.relative_path != ".":
             arguments.extend(
                 ["-pl", execution.module.relative_path, "-am"]
@@ -749,32 +730,9 @@ class MavenBuildSystemAdapter:
             # The bundled ECJ starts at Java 8. Maven runs its configured
             # compiler for this scope, with its own source/target/toolchain.
             platform_args = ()
-        elif build_major >= 9:
-            if release_level is None and source_level != target_level:
-                raise MavenResolutionError(
-                    LaunchErrorCode.FAST_COMPILE_MODEL_UNVERIFIED,
-                    "Different source and target levels cannot be reproduced "
-                    "with a bounded --release compilation.",
-                    retryable=False,
-                    suggested_next_step=(
-                        "Use the formal Maven build and restart the application."
-                    ),
-                )
-            platform_args = ("--release", str(target_level))
+        elif build_major >= 9 and release_level is not None:
+            platform_args = ("--release", str(release_level))
         else:
-            if not (
-                build_major == runtime_major == target_level == 8
-                and source_level <= 8
-            ):
-                raise MavenResolutionError(
-                    LaunchErrorCode.FAST_COMPILE_JDK_INCOMPATIBLE,
-                    "JDK 8 fast compilation requires build, runtime, and "
-                    "target platform 8.",
-                    retryable=False,
-                    suggested_next_step=(
-                        "Use the formal Maven build and restart the application."
-                    ),
-                )
             platform_args = (
                 "-source",
                 str(source_level),
@@ -1154,28 +1112,12 @@ class MavenBuildSystemAdapter:
         self,
         execution: MavenExecutionPlan,
     ) -> list[str]:
-        arguments: list[str] = [
-            *execution.maven.argv_prefix,
-            "--batch-mode",
-            "--fail-fast",
-            "-Dstyle.color=never",
-            "-f",
-            str(execution.workspace.root_pom),
-        ]
         preferences = execution.preferences
-        if preferences.user_settings_file is not None:
-            arguments.extend(
-                ["-s", str(preferences.user_settings_file)]
-            )
-        if preferences.local_repository is not None:
-            arguments.append(
-                f"-Dmaven.repo.local={preferences.local_repository}"
-            )
-        if preferences.active_profiles:
-            arguments.extend(
-                ["-P", ",".join(preferences.active_profiles)]
-            )
-        return arguments
+        return maven_command(
+            execution.maven.argv_prefix, execution.workspace.root_pom,
+            settings=preferences.user_settings_file, repository=preferences.local_repository,
+            profiles=preferences.active_profiles, offline=maven_offline(),
+        )
 
     def _source_encoding(
         self,

@@ -31,10 +31,10 @@ def compilation_modules(modules):
     fields = {
         "module_root", "source_set", "source_roots", "test_source_roots", "source_patterns", "test_source_patterns",
         "output_directory", "test_output_directory", "classpath", "test_classpath",
-        "source_encoding", "source_level", "target_java_home", "method_parameters",
+        "source_encoding", "source_level", "target_level", "release_level", "target_java_home", "method_parameters",
         "processor_entries", "processor_names", "processor_options", "lombok_entries", "test_compiler",
-        "generated_source_directory",
-        "processor_source_roots",
+        "generated_source_directory", "generation_stage",
+        "processor_source_roots", "processor_output_roots", "processor_cache_files",
         "module_name", "module_descriptor", "module_path", "patch_module", "add_reads", "add_exports",
         "add_modules", "enable_preview",
     }
@@ -64,6 +64,7 @@ class ModuleCompileSession(PersistentJdtCompileSession):
         split_tests: bool = False,
         runtime_resources: dict | None = None,
         runtime_output_aliases: dict | None = None,
+        generation_java_home=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -92,7 +93,7 @@ class ModuleCompileSession(PersistentJdtCompileSession):
                     else module.get("test_source_roots", ()),
                 }
             )
-            if split_tests and module.get("test_source_roots"):
+            if split_tests and (module.get("test_source_roots") or module.get("test_compiler", {}).get("generation_stage")):
                 self.projects.append(
                     {
                         **module,
@@ -101,6 +102,11 @@ class ModuleCompileSession(PersistentJdtCompileSession):
                             *module["classpath"],
                             *module.get("test_classpath", ()),
                         ],
+                        # A test compiler can inherit processor options but
+                        # never the production CLASS_OUTPUT resource view.
+                        "processor_output_roots": (),
+                        "processor_cache_files": {},
+                        "generation_stage": None,
                         **module.get("test_compiler", {}),
                         "name": name + "_test",
                         "scope": "test",
@@ -136,6 +142,24 @@ class ModuleCompileSession(PersistentJdtCompileSession):
         } for module in self.projects))
         for alias, original in (runtime_output_aliases or {}).items():
             self._outputs[str(Path(alias))] = self._outputs[str(Path(original))]
+        self.stages = None
+        if generation_java_home:
+            from .gradle_stages import GradleStages
+            self.stages = GradleStages(self.root, self.projects, Path(generation_java_home), self.split_tests)
+
+    @property
+    def generation_pending(self):
+        return self.stages is not None and self.stages.pending()
+
+    def _build_frame(self, client, kind, touched_sources):
+        if not self.stages:
+            return super()._build_frame(client, kind, touched_sources)
+        return self.stages.build(client, kind, touched_sources, super()._build_frame)
+
+    def interrupt(self, reason="JDT_SESSION_INTERRUPTED"):
+        if self.stages:
+            self.stages.close()
+        super().interrupt(reason)
 
     def refresh_runtime_inputs(self, modules):
         self._runtime_resources = module_resources(modules)
@@ -167,14 +191,21 @@ class ModuleCompileSession(PersistentJdtCompileSession):
         return tuple(self._module_destinations)
 
     def _processor_input_scopes(self):
-        return {self.private_project / project["name"]: project.get("processor_options", {})
+        return {self.private_project / project["name"]: {
+                    key: value for key, value in project.get("processor_options", {}).items()
+                    if key not in project.get("processor_cache_files", {})
+                }
                 for project in self.projects if project.get("processor_entries")}
 
-    def _processor_source_scopes(self):
-        return {self.private_project / project["name"]: tuple(Path(p) for p in (
-                    project["source_roots"] if project.get("processor_source_roots") is None
-                    else project["processor_source_roots"]))
-                for project in self.projects if project.get("processor_entries")}
+    def _processor_resource_scopes(self):
+        return {
+            self.private_project / project["name"]: (
+                project["source_roots"] if project.get("processor_source_roots") is None
+                else project["processor_source_roots"],
+                project.get("processor_output_roots", ()),
+            )
+            for project in self.projects if project.get("processor_entries")
+        }
 
     def _generated_source_origins(self):
         return {self.private_project / project["name"] / ".apt_generated":
@@ -196,11 +227,13 @@ class ModuleCompileSession(PersistentJdtCompileSession):
 
     def runtime_classpath(self, entries):
         result = []
+        generated = self.stages.paths if self.stages else {}
         for entry in entries:
             output = self._outputs.get(str(Path(entry)))
-            result.append(output if output is not None else Path(entry))
+            result.append(output if output is not None else generated.get(str(entry), Path(entry)))
             result.extend(
-                Path(p) for p in self._runtime_resources.get(str(Path(entry)), ()) if Path(p).is_dir()
+                generated.get(p, Path(p)) for p in self._runtime_resources.get(str(Path(entry)), ())
+                if p in generated or Path(p).is_dir()
             )
         return tuple(dict.fromkeys(result))
 
@@ -215,6 +248,12 @@ class ModuleCompileSession(PersistentJdtCompileSession):
     def _prepare_worker_command(self):
         # Reuse the existing JVM command/configuration materialization once.
         command = super()._prepare_worker_command()
+        generated = self.stages.paths if self.stages else {}
+        if self.stages:
+            for name in self.stages.stages:
+                (self.private_project / name / "generated-src").mkdir(parents=True, exist_ok=True)
+        for path in generated.values():
+            path.mkdir(parents=True, exist_ok=True)
         properties = []
         names = {str(Path(m["output_directory"])): m["name"] for m in self.projects}
         test_outputs = {
@@ -232,14 +271,18 @@ class ModuleCompileSession(PersistentJdtCompileSession):
                 )
                 return path.as_posix()
 
+            target_level = module.get("target_level") or module["source_level"]
             entries = list(
                 discover_target_system_entries(
-                    Path(module["target_java_home"]), module["source_level"]
+                    Path(module["target_java_home"]), target_level
                 )
             )
             for entry in module["classpath"]:
                 local = names.get(str(Path(entry)))
-                entries.append("project:" + local if local else entry)
+                if entry in generated:
+                    entries.append("workspace:/" + generated[entry].relative_to(self.private_project).as_posix())
+                else:
+                    entries.append("project:" + local if local else entry)
             prefix = name + "."
             if module.get("enable_preview"):
                 properties.append(prefix + "enable_preview=true")
@@ -256,12 +299,15 @@ class ModuleCompileSession(PersistentJdtCompileSession):
                     prefix + "classpath=" + write_paths(".classpath.txt", entries),
                     prefix + "encoding=" + module["source_encoding"],
                     prefix + "level=" + str(module["source_level"]),
+                    prefix + "target_level=" + str(target_level),
                     prefix + "scope=" + module.get("scope", "main"),
                     prefix
                     + "parameters="
                     + str(module.get("method_parameters", False)).lower(),
                 )
             )
+            if module.get("release_level") is not None:
+                properties.append(prefix + "release=true")
             if module.get("processor_entries"):
                 properties.append(
                     prefix
@@ -269,10 +315,15 @@ class ModuleCompileSession(PersistentJdtCompileSession):
                     + write_paths(".processors.txt", module["processor_entries"])
                 )
             if module.get("processor_names") or module.get("processor_options"):
+                options = dict(module.get("processor_options", {}))
+                for key, relative in module.get("processor_cache_files", {}).items():
+                    path = self.root / "apt-cache" / name / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    options[key] = str(path)
                 settings = write_processor_settings(
                     self.root / (name + ".apt.properties"),
                     module.get("processor_names", ()),
-                    module.get("processor_options", {}),
+                    options,
                 )
                 properties.append(prefix + "apt_settings=" + settings.as_posix())
             if module.get("test_source_roots"):

@@ -321,6 +321,13 @@ def test_project_restart_switches_jdk_without_rebuilding_workspace(
                         switched["compiled_source_count"] == 0 and classes() == stamps
                     )
                     verify(17, "v1")
+                    status = await call(session, "java_status", action="status", details=True)
+                    details = status["compile_details"]
+                    assert "compile_details" not in status["last_reload"]
+                    runtime = details["environment"]["application_jvm"]
+                    assert runtime["major"] == 17 and runtime["source"] == "java_home"
+                    assert details["cache_reason"] == "memory"
+                    assert "worker_start" not in details.get("timing_ms", {})
                     inherited = await call(
                         session, "java_application", action="restart"
                     )
@@ -420,6 +427,10 @@ def test_incompatible_class_version_fails_on_the_selected_jdk(tmp_path):
                         result.get("ok") is False
                         and result.get("error_code") == "JVM_START_FAILED"
                     ), result
+                    diagnostic = result["diagnostic"]
+                    assert diagnostic["stage"] == "app_launch"
+                    assert "UnsupportedClassVersionError" in str(diagnostic)
+                    assert Path(diagnostic["diagnostic_file"]).is_file()
                     output = await call(session, "java_status", action="logs")
                     assert "UnsupportedClassVersionError" in "".join(output["lines"]), (
                         output

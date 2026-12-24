@@ -11,12 +11,31 @@
 uv run --locked python -m scripts.java_regression --run-release
 ```
 
-指定 `--run-release` 且不加筛选条件时，串行运行本目录的所有 JSON 清单。初始资产为 100 个不同仓库：Maven 59、Gradle 41。
+指定 `--run-release` 且不加筛选条件时，串行运行本目录所有 JSON 清单中的可执行项。
+目前登记 **134 个不同仓库**（Maven 83、Gradle 51），其中 133 项可执行，1 项仅保留记录。
+
 [JRE 60](jre-60.json) 对应 2026-12-10 的 60 项报告，保留原选测全名；
 [JRE/JDT 40](jre-40.json) 对应 2026-12-11 的 40 项报告。后者正文缺少逐项选测及编辑位置，
 按固定提交、模块和可执行测试补选，不能当成历史测试逐项重放。Javalin 在 Java 主源码上修改，
 使用同模块启用的 Kotlin 测试。两批统一重新固定编辑点：96 项主源码，4 项测试源码。
 不截停原生后端，也不将其当作 JDT 编译通过。
+
+[新增 25 项](jre-25.json) 对应 2026-12-15 的原生主编译通过样本，沿用 CSV 的提交、
+构建 JDK、模块和选测。15 项沿用编辑文件，另补 9 项；方法行号统一按固定提交重新选取。
+`reference_only` 仅保留来源和排除理由，不检出、不运行、不计入通过率。
+其中 Eventuate 和 Spring AI 的选测依赖外部服务，涉及写入索引或拉取模型；
+仅在隔离环境执行，不能连接正在使用的服务。见[分阶段复测记录](../../../docs/java-compatibility-followup-2026-12.md)。
+
+[盲测 9 项](blind-9.json) 固定了[三轮盲测及补测](../../../docs/java-build-compatibility-strategy.zh-CN.md#三轮盲测)
+的提交、模块、构建 JDK 和原选测。批跑改动的是仓库已有的主源码方法，不依赖当时的临时 HTTP 入口。
+9 项均执行，原先的两个失败样本照常计入报告和退出码。复跑时注意：
+
+- Failsafe：原先在 TestNG 监听器处失败。[修复后](../../../docs/java-compatibility-followup-2026-12.md#已修maven-与-gradle-的-testng-显式监听器)
+  原生与 joLink 均为 2/2，单项批跑已验证冷跑、无改动复用和一次编辑。因 ECJ 泛型差异仍选 Maven 编译。
+- XXL-JOB：POM 默认跳过测试，清单显式开启。盲测时原生与 joLink 均缺少 JUnit 的
+  `TempDirDeletionStrategy`，不能将跳过测试的构建成功计为通过。
+- Togglz：上游要求至少运行一项测试，原生额外选取 core 的 `NamedFeatureTest`。
+  双方只比较 testing 模块 `TestFeatureManagerTest` 的结果，原生总耗时包含额外选测。
 
 ## 环境
 
@@ -47,6 +66,8 @@ uv run --locked python -m scripts.java_regression --run-release --out ~/jolink-r
 
 # 分批、按项目抽测。多个 --suite 或 --project 可以重复传
 uv run --locked python -m scripts.java_regression --run-release --suite jre-60 --rounds 1
+uv run --locked python -m scripts.java_regression --run-release --suite jre-25 --rounds 1
+uv run --locked python -m scripts.java_regression --run-release --suite blind-9 --rounds 1
 uv run --locked python -m scripts.java_regression --run-release --project spring-guides/gs-rest-service --project jkazama/sample-boot-jpa
 
 # 从本机镜像 OWNER/REPO 取 Git 对象（普通克隆或裸仓库均可），不会读取工作树修改
@@ -108,5 +129,6 @@ Boolean 系统属性检查，两边标记相同、每轮不同。检查预期类
 `module` 是相对 root 的测试模块，均默认 `.`。测试填完整类名，`edit` 相对仓库，
 行号从 1 开始，选择以左花括号结束的普通方法声明，避免构造方法、抽象方法、生成文件或禁用测试。
 特殊配置参考现有记录：`task` 指定 Gradle Test 任务，`native_task` 覆盖原生命令的任务路径，
-`phase` 选择 Maven 阶段，`flags` 为双方均需使用的构建参数。先用 `--project` 验证一轮，
-检查原生 XML、真实编译类型和 class 标记，再加入发版范围。
+`phase` 选择 Maven 阶段，`flags` 为双方均需使用的构建参数。Maven 上游禁止零测试时，
+可用 `native_extra_tests` 指定上游测试全名列表，仅用于原生对照的 `-Dtest`，不改变 MCP 选测。
+先用 `--project` 验证一轮，检查原生 XML、真实编译类型和 class 标记，再加入发版范围。

@@ -3,7 +3,7 @@
 ## 当前产品
 
 - [英文安装说明](../INSTALL.md) / [中文安装说明](../INSTALL.zh-CN.md)
-- [Agent Skill](../skills/jolink-java/SKILL.md)
+- [发现 Hook](../src/jolink_runtime/discovery_hook.py)
 - [MCP 工具与调用语义](mcp-contract-v0.1.md)
 - [本轮功能增强与调用示例](enhancements.zh-CN.md)
 - [项目启动流程](project-launch-contract-v0.1.md)

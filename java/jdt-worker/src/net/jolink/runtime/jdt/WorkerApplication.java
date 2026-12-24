@@ -77,6 +77,18 @@ public final class WorkerApplication implements IApplication {
 
     void useProjectName(String name) { projectName = name; }
     private boolean enablePreview;
+    private String targetLevel;
+    private boolean releaseEnabled;
+
+    static String jdtVersion(String level) {
+        return "8".equals(level) ? JavaCore.VERSION_1_8 : level;
+    }
+
+    void configureCompilerTarget(String target, boolean release) {
+        targetLevel = target;
+        releaseEnabled = release;
+        javaModules.setRelease(release && target != null && !target.isEmpty() ? jdtVersion(target) : null);
+    }
 
     void configureModules(String paths, String patch, String reads, String exports, String roots, boolean preview) throws Exception {
         javaModules.configure(paths, patch, reads, exports, roots);
@@ -286,11 +298,16 @@ public final class WorkerApplication implements IApplication {
             return Integer.valueOf(2);
         }
         String sourceLevel = arguments.getOrDefault("source-level", "8");
-        if (!JavaCore.isJavaSourceVersionSupportedByCompiler(
-                "8".equals(sourceLevel) ? JavaCore.VERSION_1_8 : sourceLevel)) {
+        if (!JavaCore.isJavaSourceVersionSupportedByCompiler(jdtVersion(sourceLevel))) {
             emitError("INVALID_SOURCE_LEVEL", "Unsupported source level.");
             return Integer.valueOf(2);
         }
+        String targetLevelArg = arguments.getOrDefault("target-level", sourceLevel);
+        if (!JavaCore.isJavaSourceVersionSupportedByCompiler(jdtVersion(targetLevelArg))) {
+            emitError("INVALID_TARGET_LEVEL", "Unsupported target level.");
+            return Integer.valueOf(2);
+        }
+        boolean releaseArg = "true".equalsIgnoreCase(arguments.getOrDefault("release", "false"));
         boolean methodParameters = "true".equalsIgnoreCase(
                 arguments.getOrDefault("parameters", "false"));
         instrumentationEnabled = !"disabled".equals(
@@ -303,6 +320,7 @@ public final class WorkerApplication implements IApplication {
             configureModules(arguments.get("module-path-file"), arguments.get("patch-module"),
                     arguments.get("add-reads-file"), arguments.get("add-exports-file"),
                     arguments.get("add-modules-file"), Boolean.parseBoolean(arguments.get("enable-preview")));
+            configureCompilerTarget(targetLevelArg, releaseArg);
             initialize(
                     Paths.get(systemLibrariesFile),
                     sourceEncoding,
@@ -450,6 +468,13 @@ public final class WorkerApplication implements IApplication {
                 new IPath[0],
                 output.getFullPath(),
                 new IClasspathAttribute[0]));
+        IFolder generated = project.getFolder("generated-src");
+        if (Files.isDirectory(generated.getLocation().toFile().toPath())) {
+            generated.refreshLocal(IResource.DEPTH_INFINITE, monitor);
+            if (!requestedCharset.equals(Charset.forName(generated.getDefaultCharset(true))))
+                generated.setDefaultCharset(canonicalSourceEncoding, monitor);
+            classpath.add(JavaCore.newSourceEntry(generated.getFullPath()));
+        }
         for (String line : Files.readAllLines(
                 systemLibrariesFile, StandardCharsets.UTF_8)) {
             String value = line.trim();
@@ -460,6 +485,11 @@ public final class WorkerApplication implements IApplication {
                             new org.eclipse.core.runtime.Path("/" + value.substring(8)),
                             new org.eclipse.jdt.core.IAccessRule[0], false,
                             javaModules.attributes(value, project, JavaCore.newClasspathAttribute("without_test_code", Boolean.toString(!testsIncluded.contains(value.substring(8))))), false));
+                    continue;
+                }
+                if (value.startsWith("workspace:/")) {
+                    IPath folder = new org.eclipse.core.runtime.Path(value.substring("workspace:".length()));
+                    classpath.add(JavaCore.newLibraryEntry(folder, null, null));
                     continue;
                 }
                 Path entry = Paths.get(value);
@@ -555,11 +585,13 @@ public final class WorkerApplication implements IApplication {
                 option.setValue(JavaCore.IGNORE);
             }
         }
-        String compliance = "8".equals(sourceLevel) ? JavaCore.VERSION_1_8 : sourceLevel;
-        JavaCore.setComplianceOptions(compliance, options);
-        options.put(JavaCore.COMPILER_SOURCE, compliance);
-        options.put(JavaCore.COMPILER_COMPLIANCE, compliance);
-        options.put(JavaCore.COMPILER_CODEGEN_TARGET_PLATFORM, compliance);
+        String source = jdtVersion(sourceLevel);
+        String target = jdtVersion(targetLevel == null || targetLevel.isEmpty() ? sourceLevel : targetLevel);
+        JavaCore.setComplianceOptions(target, options);
+        options.put(JavaCore.COMPILER_SOURCE, source);
+        options.put(JavaCore.COMPILER_COMPLIANCE, target);
+        options.put(JavaCore.COMPILER_CODEGEN_TARGET_PLATFORM, target);
+        options.put(JavaCore.COMPILER_RELEASE, releaseEnabled ? JavaCore.ENABLED : JavaCore.DISABLED);
         // Development output keeps source/line/local metadata for JDWP, even
         // when the native build disables debug information for release classes.
         options.put(JavaCore.COMPILER_SOURCE_FILE_ATTR, JavaCore.GENERATE);
@@ -862,12 +894,20 @@ public final class WorkerApplication implements IApplication {
             String[] parts = line.split("\t");
             String kind = parts[1];
             List<String> touchedSources = null;
-            if (parts.length > 2) {
+            boolean staged = modules != null && parts.length > 2 && parts[2].startsWith("@");
+            int firstPath = staged ? 3 : 2;
+            if (parts.length > firstPath) {
                 touchedSources = new ArrayList<>();
-                for (int index = 2; index < parts.length; index++) {
+                for (int index = firstPath; index < parts.length; index++) {
                     touchedSources.add(new String(Base64.getDecoder().decode(
                             parts[index]), StandardCharsets.UTF_8));
                 }
+            }
+            if (staged && (kind.equals("FULL") || kind.equals("INCREMENTAL"))) {
+                build(kind.equals("FULL") ? IncrementalProjectBuilder.FULL_BUILD
+                        : IncrementalProjectBuilder.INCREMENTAL_BUILD, kind, new NullProgressMonitor(),
+                        null, touchedSources, parts[2].substring(1));
+                return true;
             }
             if (kind.equals("FULL")) {
                 build(IncrementalProjectBuilder.FULL_BUILD, kind,
@@ -1070,11 +1110,23 @@ public final class WorkerApplication implements IApplication {
             NullProgressMonitor buildMonitor,
             ActiveBuild active,
             List<String> touchedSources) throws Exception {
-        SourcePathFiler.beginBuild();
-        ProcessorMessager.beginBuild();
+        build(buildKind, requestedKind, buildMonitor, active, touchedSources, null);
+    }
+
+    private void build(int buildKind, String requestedKind, NullProgressMonitor buildMonitor,
+            ActiveBuild active, List<String> touchedSources, String stage) throws Exception {
+        // A generator may separate two parts of one build. Keep APT reads
+        // across the parts until the client takes its single final snapshot.
+        if (stage == null || !stage.startsWith("+")) {
+            SourcePathFiler.beginBuild();
+            ProcessorMessager.beginBuild();
+        }
         BuildDecisionTrace.begin();
         try {
-            buildWithTrace(buildKind, requestedKind, buildMonitor, active, touchedSources);
+            if (modules != null)
+                emit(modules.build(buildKind, requestedKind, touchedSources, buildMonitor, stage));
+            else
+                buildWithTrace(buildKind, requestedKind, buildMonitor, active, touchedSources);
         } finally {
             BuildDecisionTrace.end();
         }
@@ -1083,10 +1135,6 @@ public final class WorkerApplication implements IApplication {
     private void buildWithTrace(
             int buildKind, String requestedKind, NullProgressMonitor buildMonitor,
             ActiveBuild active, List<String> touchedSources) throws Exception {
-        if (modules != null) {
-            emit(modules.build(buildKind, requestedKind, touchedSources, buildMonitor));
-            return;
-        }
         OutputChanges outputs = new OutputChanges(project);
         BuildObservation.begin();
         WorkerMetrics.resetPeaks();

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import hashlib
+import shutil
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,8 +14,15 @@ from typing import Any, Sequence
 
 from .build_world_identity import build_world_fingerprint
 from .configuration_inputs import module_preparation_fields
+from .compiler_backend import backend_selection
 from .compiler_profile import classify_compiler_arguments, skipped_compiler_checks
-from .jdt_compile_session import SUPPORTED_JAVA_LEVELS, JdtBuildWorldPlan, resource_tree_fingerprint, select_target_system_home
+from .jdt_compile_session import (
+    SUPPORTED_JAVA_LEVELS,
+    JdtBuildWorldPlan,
+    resolve_compile_platform,
+    resource_tree_fingerprint,
+    select_target_system_home,
+)
 
 
 _PROCESSOR_SERVICE = "META-INF/services/javax.annotation.processing.Processor"
@@ -381,7 +390,12 @@ def create_gradle_runtime_build_world(
             dependency_entries=dependencies,
             processor_entries=(),
             lombok_entries=tuple(lombok_entries),
-            target_java_home=select_target_system_home((target_java_home,), source_level),
+            target_java_home=resolve_compile_platform(
+                target_java_home,
+                compiler_major=compile_task.get("compilerJavaVersion"),
+                target_level=source_level,
+                release_level=compile_task.get("release"),
+            )[0],
             source_encoding=encoding,
             source_level=source_level,
             generated_source_directory=Path(compile_task["generatedSourceOutputDirectory"])
@@ -406,11 +420,38 @@ def create_gradle_runtime_build_world(
     )
 
 
+def _application_resources(modules, classpath):
+    """A later Test or clean can replace Gradle's shared processResources output."""
+    from .jdt_workspace_store import jolink_cache_root
+
+    snapshots = {}
+    cache = jolink_cache_root() / "gradle-resources"
+    for module in modules:
+        deferred = module.get("generation_stage", {}).get("outputs", ())
+        for entry in module["resource_roots"]:
+            path = Path(entry)
+            if entry in deferred or entry == module["output_directory"] or not path.is_dir():
+                continue
+            target = cache / resource_tree_fingerprint((path,))
+            if not target.is_dir():
+                cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                    staged = shutil.copytree(path, Path(tmp) / "tree")
+                    if not target.exists():
+                        staged.rename(target)
+            snapshots[path] = target
+            module.setdefault("preparation_roots", []).append(str(target))
+        module["resource_roots"] = [str(snapshots.get(Path(p), p)) for p in module["resource_roots"]]
+    return tuple(snapshots.get(p, p) for p in classpath)
+
+
 def _module_runtime_world(model, project_root, inputs, environment_names):
     from .gradle_module_world import module_world
 
     project_root = project_root.expanduser().resolve(strict=False)
     modules, target, classpath = module_world(model)
+    if "native_compile" not in target:
+        classpath = _application_resources(modules, classpath)
     inputs = (*inputs, *descriptor_inputs(modules))
     configuration = tuple(
         dict.fromkeys(
@@ -441,7 +482,8 @@ def _module_runtime_world(model, project_root, inputs, environment_names):
             if target.get("generated_source_directory") else None,
         processor_source_roots=tuple(Path(p) for p in target["processor_source_roots"])
             if target.get("processor_source_roots") is not None else None,
-        target_level=target["source_level"],
+        target_level=target.get("target_level", target["source_level"]),
+        release_level=target.get("release_level"),
         fingerprint="",  # Finalized by the shared launch configuration capture.
         configuration_inputs=configuration,
         configuration_environment_names=tuple(environment_names),
@@ -449,6 +491,7 @@ def _module_runtime_world(model, project_root, inputs, environment_names):
         method_parameters=target["method_parameters"],
         resource_roots=resources,
         modules=modules,
+        backend_selection=backend_selection(model, target),
         skipped_compiler_checks=skipped_compiler_checks(modules),
     )
     return GradleRuntimeBuildWorld(

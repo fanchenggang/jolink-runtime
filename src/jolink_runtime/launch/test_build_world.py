@@ -36,6 +36,9 @@ class JavaTestBuildWorld:
     javac_executable: Path
     configuration_inputs: tuple[Path, ...]  # Persistent originals, not effective POMs or resources.
     configuration_environment_names: tuple[str, ...]
+    target_level: int | None = None
+    lombok_entries: tuple[Path, ...] = ()
+    release_level: int | None = None
     upstream_source_roots: tuple[Path, ...] = ()
     worker_min_heap_mb: int = 64
     worker_max_heap_mb: int = 2048
@@ -55,6 +58,8 @@ class JavaTestBuildWorld:
     test_executions: tuple[dict[str, Any], ...] = ()
     framework_options: dict[str, str] = field(default_factory=dict)
     compilation_configuration: dict[str, Any] = field(default_factory=dict)
+    compile_environment: dict[str, Any] = field(default_factory=dict)
+    backend_selection: dict[str, str] | None = None
     generated_source_directory: Path | None = None
     processor_source_roots: tuple[Path, ...] | None = None
     module_descriptor: Path | None = None

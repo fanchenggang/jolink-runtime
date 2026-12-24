@@ -22,10 +22,13 @@ import urllib.parse
 import uuid
 import zipfile
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from ..diagnostics import report
 from ..core.diagnostic_logging import log_diagnostic, stderr_tail
+from . import compile_observation as observation
 from .build_world_identity import build_world_fingerprint
 from .java_source_layout import source_relative_path
 from .jdt_workspace_store import replace_workspace_file
@@ -33,8 +36,16 @@ from .lombok_configuration import LombokConfigurationInputs
 from .processor_file_inputs import ProcessorFileInputs
 from .process_tree import ProcessTreeHandle, ProcessTreeTerminator
 from .product_assets import canonical_lf_bytes
-from .runtime_download import download_file
-from .runtime_install import PreparationCancelled, check_cancelled, create_directory, error_details, report_progress
+from .runtime_download import DownloadIntegrityError, download_file
+from .runtime_install import (
+    PreparationCancelled,
+    check_cancelled,
+    create_directory,
+    error_details,
+    install_lock,
+    install_staging,
+    report_progress,
+)
 from .toolchain import JavaToolchainCandidate
 
 logger = logging.getLogger(__name__)
@@ -89,7 +100,6 @@ class JdtCandidate:
     lock: dict[str, Any]
     worker_java_minimum: int = 17
     worker_class_major: int = 61
-    _product_install_lock = threading.Lock()
 
     @classmethod
     def load_product(cls) -> "JdtCandidate":
@@ -125,7 +135,8 @@ class JdtCandidate:
             return cls._load_root(lock, product_root, verify=False)
         except JdtCompileError:
             pass
-        with cls._product_install_lock:
+        # Different Worker identities can share the same candidate's plugins/.
+        with install_lock(product_root.parent / ".install.lock", waiting_phase="waiting_for_jdt"):
             try:
                 return cls._load_root(lock, product_root, verify=False)
             except JdtCompileError:
@@ -271,9 +282,7 @@ class JdtCandidate:
         legacy_roots: Sequence[Path],
     ) -> None:
         create_directory(product_root.parent, parents=True, exist_ok=True)
-        temporary = product_root.parent / (
-            f".{product_root.name}.{uuid.uuid4().hex}.tmp"
-        )
+        temporary = install_staging(product_root)
         plugins = temporary / "plugins"
         configuration = temporary / "configuration"
         create_directory(plugins, parents=True)
@@ -303,28 +312,24 @@ class JdtCandidate:
                 )
                 if source is not None:
                     shutil.copyfile(source, destination)
-                    actual_sha = _sha256_file(destination)
+                    if _sha256_file(destination) != expected:
+                        raise JdtCompileError(
+                            "JDT_CANDIDATE_INTEGRITY_MISMATCH",
+                            f"Copied JDT artifact failed verification: {artifact_name}.",
+                            context={"artifact": artifact_name},
+                        )
                 else:
-                    actual_sha = cls._download_product_artifact(
+                    cls._download_product_artifact(
                         f"{repository}/plugins/{artifact_name}",
                         destination,
                         artifact=artifact_name,
+                        expected_sha256=expected,
                     )
-                if actual_sha != expected:
-                    raise JdtCompileError(
-                        "JDT_CANDIDATE_INTEGRITY_MISMATCH",
-                        f"Downloaded JDT artifact failed verification: {artifact_name}.",
-                        context={"artifact": artifact_name},
-                    )
-
                 cached = jar_cache / artifact_name
                 if source != cached:
-                    partial = jar_cache / f".{uuid.uuid4().hex}.{artifact_name}.part"
-                    try:
-                        shutil.copyfile(destination, partial)
-                        partial.replace(cached)
-                    finally:
-                        partial.unlink(missing_ok=True)
+                    partial = temporary / "cache.part"
+                    shutil.copyfile(destination, partial)
+                    partial.replace(cached)
                 report_progress(completed_files=index + 1)
 
             check_cancelled()
@@ -383,7 +388,7 @@ class JdtCandidate:
             raise
         except Exception as error:
             details = error_details(error)
-            logger.exception("jdt.install.failed artifact=%s details=%s", artifact_name, details)
+            logger.error("jdt.install.failed artifact=%s details=%s", artifact_name, details)
             raise JdtCompileError(
                 "JDT_CANDIDATE_INSTALL_FAILED",
                 "The locked JDT Candidate could not be installed.",
@@ -401,6 +406,7 @@ class JdtCandidate:
         destination: Path,
         *,
         artifact: str,
+        expected_sha256: str,
     ) -> str:
         parsed = urllib.parse.urlsplit(url)
         try:
@@ -409,7 +415,14 @@ class JdtCandidate:
                 mirror_path=parsed.path.lstrip("/")
                 if parsed.hostname == "download.eclipse.org" else None,
                 max_bytes=64 * 1024 * 1024,
+                expected_sha256=expected_sha256,
             )
+        except DownloadIntegrityError as error:
+            raise JdtCompileError(
+                "JDT_CANDIDATE_INTEGRITY_MISMATCH",
+                f"Downloaded JDT artifact failed verification: {artifact}.",
+                context={"artifact": artifact},
+            ) from error
         except PreparationCancelled:
             raise
         except Exception as error:
@@ -420,21 +433,27 @@ class JdtCandidate:
             ) from error
 
     def verify_worker_java(self, java_home: Path) -> WorkerJavaRuntime:
-        home = java_home.expanduser().resolve(strict=True)
+        home = java_home.expanduser().resolve(strict=False)
+
+        def mismatch(message, major=None):
+            override = self.lock.get("worker_runtime") == "temurin-21" and os.environ.get("JOLINK_WORKER_JAVA_HOME")
+            worker = {"major": major, "required_minimum": self.worker_java_minimum,
+                      "source": "JOLINK_WORKER_JAVA_HOME" if override else "candidate"}
+            hint = ("Unset JOLINK_WORKER_JAVA_HOME to use the managed runtime, or set it to "
+                    if override else "Use ")
+            hint += (f"a 64-bit Java {self.worker_java_minimum}+ runtime and restart joLink MCP. "
+                     "java_home and build_java_home do not select the Worker.")
+            return JdtCompileError("JDT_WORKER_JDK_IDENTITY_MISMATCH", message,
+                                   context={"worker_java": worker, "suggested_next_step": hint})
+
         executable = home / "bin" / (
             "java.exe" if os.name == "nt" else "java"
         )
         if not executable.is_file():
-            raise JdtCompileError(
-                "JDT_WORKER_JDK_IDENTITY_MISMATCH",
-                "The JDT Worker Java executable is unavailable.",
-            )
+            raise mismatch("The JDT Worker Java executable is unavailable.")
         if self.worker_java_sha256 is not None:
             if _sha256_file(executable) != self.worker_java_sha256:
-                raise JdtCompileError(
-                    "JDT_WORKER_JDK_IDENTITY_MISMATCH",
-                    "The JDT Worker JDK does not match the locked candidate.",
-                )
+                raise mismatch("The JDT Worker JDK does not match the locked candidate.")
         try:
             observed = subprocess.run(
                 [str(executable), "-XshowSettings:properties", "-version"],
@@ -446,37 +465,26 @@ class JdtCandidate:
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise JdtCompileError(
-                "JDT_WORKER_JDK_IDENTITY_MISMATCH",
-                "The JDT Worker JDK version could not be verified.",
-            ) from error
+            raise mismatch("The JDT Worker JDK version could not be verified.") from error
         output = (observed.stderr or observed.stdout)
         match = re.search(
             r'version\s+"(?P<first>\d+)(?:\.(?P<second>\d+))?',
             output,
         )
         if match is None:
-            raise JdtCompileError(
-                "JDT_WORKER_JDK_IDENTITY_MISMATCH",
-                "The JDT Worker JDK version output is unrecognized.",
-            )
+            raise mismatch("The JDT Worker JDK version output is unrecognized.")
         major = int(match.group("first"))
         if major == 1 and match.group("second") is not None:
             major = int(match.group("second"))
         if major < self.worker_java_minimum:
-            raise JdtCompileError(
-                "JDT_WORKER_JDK_IDENTITY_MISMATCH",
-                "The JDT Worker JDK is older than the locked minimum.",
-            )
+            raise mismatch(f"JDT Worker Java {major} is below the required minimum of "
+                           f"Java {self.worker_java_minimum}.", major)
         data_model_match = re.search(
             r"(?m)^\s*sun\.arch\.data\.model\s*=\s*(32|64)\s*$",
             output,
         )
         if data_model_match is None:
-            raise JdtCompileError(
-                "JDT_WORKER_JDK_IDENTITY_MISMATCH",
-                "The JDT Worker JDK data model could not be verified.",
-            )
+            raise mismatch("The JDT Worker JDK data model could not be verified.", major)
         return WorkerJavaRuntime(
             home=home,
             executable=executable,
@@ -749,6 +757,7 @@ class JdtBuildWorldPlan:
     configuration_inputs: tuple[Path, ...]
     configuration_environment_names: tuple[str, ...]
     javac_executable: Path
+    release_level: int | None = None
     method_parameters: bool = False
     freshness_entries: tuple[Path, ...] = ()
     resource_roots: tuple[Path, ...] = ()
@@ -769,8 +778,11 @@ class JdtBuildWorldPlan:
     preparation_roots: tuple[Path, ...] = ()
     preparation_resource_sets: tuple[dict[str, Any], ...] = ()
     configuration_stamps: dict[str, str] | None = None
+    environment_stamps: dict[str, str] | None = None
     preparation_baseline: dict[str, Any] | None = None
     compilation_configuration: dict[str, Any] = field(default_factory=dict)
+    compile_environment: dict[str, Any] = field(default_factory=dict)
+    backend_selection: dict[str, str] | None = None
     generated_source_directory: Path | None = None
     processor_source_roots: tuple[Path, ...] | None = None
     module_name: str | None = None
@@ -863,25 +875,120 @@ def discover_java8_system_entries(java_home: Path) -> tuple[Path, ...]:
     return tuple(entries)
 
 
+def _ct_sym_release_code(level: int) -> str:
+    return str(level) if level < 10 else chr(65 + level - 10)
+
+
+@lru_cache(maxsize=32)
+def _inspect_ct_sym(path_text: str, mtime_ns: int, size: int) -> tuple[frozenset[str], dict[str, frozenset[str]]]:
+    releases: set[str] = set()
+    modules_by_code: dict[str, set[str]] = {}
+    with zipfile.ZipFile(path_text) as archive:
+        for name in archive.namelist():
+            parts = name.split("/")
+            codes = parts[0]
+            if not codes:
+                continue
+            for code in codes:
+                releases.add(code)
+            if len(parts) >= 3 and parts[2] == "module-info.sig":
+                for code in codes:
+                    modules_by_code.setdefault(code, set()).add(parts[1])
+    return frozenset(releases), {code: frozenset(mods) for code, mods in modules_by_code.items()}
+
+
+def _ct_sym_info(java_home: Path) -> tuple[frozenset[str], dict[str, frozenset[str]]] | None:
+    try:
+        home = java_home.expanduser().resolve(strict=True)
+        if not (home / "lib/jrt-fs.jar").is_file():
+            return None
+        ct_sym = home / "lib/ct.sym"
+        if not ct_sym.is_file():
+            return None
+        stat = ct_sym.stat()
+        return _inspect_ct_sym(str(ct_sym), stat.st_mtime_ns, stat.st_size)
+    except (OSError, zipfile.BadZipFile):
+        return None
+
+
+def ct_sym_release_supported(java_home: Path, release_level: int) -> bool:
+    info = _ct_sym_info(java_home)
+    if info is None:
+        return False
+    return _ct_sym_release_code(int(release_level)) in info[0]
+
+
+def ct_sym_modules(java_home: Path, release_level: int) -> frozenset[str] | None:
+    info = _ct_sym_info(java_home)
+    if info is None:
+        return None
+    code = _ct_sym_release_code(int(release_level))
+    if code not in info[0]:
+        return None
+    return info[1].get(code, frozenset())
+
+
 def discover_target_system_entries(
     java_home: Path,
-    target_level: int,
+    target_level: int = 8,
 ) -> tuple[Path, ...]:
-    if int(target_level) == 8:
-        return discover_java8_system_entries(java_home)
-    if 9 <= int(target_level) <= 26:
-        home = java_home.expanduser().resolve(strict=True)
-        jrt = home / "lib/jrt-fs.jar"
-        if not jrt.is_file():
-            raise JdtCompileError(
-                "JDT_TARGET_PLATFORM_UNAVAILABLE",
-                "The target JDK has no jrt-fs.jar system image.",
-            )
+    level = int(target_level)
+    if level not in SUPPORTED_JAVA_LEVELS:
+        raise JdtCompileError(
+            "JDT_TARGET_PLATFORM_UNSUPPORTED",
+            "The product JDT model supports Java target 8 through 26.",
+        )
+    home = java_home.expanduser().resolve(strict=True)
+    jrt = home / "lib/jrt-fs.jar"
+    if jrt.is_file():
         return (jrt,)
+    if level == 8:
+        return discover_java8_system_entries(home)
     raise JdtCompileError(
-        "JDT_TARGET_PLATFORM_UNSUPPORTED",
-        "The product JDT model supports Java target 8 through 26.",
+        "JDT_TARGET_PLATFORM_UNAVAILABLE",
+        "The target JDK has no jrt-fs.jar system image.",
     )
+
+
+def resolve_compile_platform(
+    compiler_home: Path,
+    *,
+    compiler_major: int | None,
+    target_level: int,
+    release_level: int | None,
+    preferred: Iterable[Path] = (),
+) -> tuple[Path, int | None]:
+    """Choose the system library JDK and whether JDT --release (ct.sym) is active.
+
+    - Without --release (source/target only), javac compiles against the active
+      compiler JDK's own standard library while emitting target_level bytecode.
+    - With --release N, use the compiler JDK's ct.sym when available (matching
+      native javac --release N without requiring an older JDK installation), or
+      fall back to an installed JDK N target platform.
+    """
+    target = int(target_level)
+    if target not in SUPPORTED_JAVA_LEVELS:
+        raise JdtCompileError(
+            "JDT_TARGET_PLATFORM_UNSUPPORTED",
+            "The bundled JDT supports target 8 through 26.",
+        )
+    home = compiler_home.expanduser().resolve(strict=False)
+    if release_level is None:
+        return home, None
+    release = int(release_level)
+    if release not in SUPPORTED_JAVA_LEVELS:
+        raise JdtCompileError(
+            "JDT_TARGET_PLATFORM_UNSUPPORTED",
+            "The bundled JDT supports target 8 through 26.",
+        )
+    major = compiler_major
+    if major is None and home.is_dir():
+        major = JavaToolchainCandidate.from_home(home, "compile_platform").major_version
+    if major == release:
+        return home, None
+    if major is not None and major > release and ct_sym_release_supported(home, release):
+        return home, release
+    return select_target_system_home((home, *preferred), release), None
 
 
 def select_target_system_home(
@@ -968,6 +1075,8 @@ class PersistentJdtCompileSession:
         classpath_entries: Sequence[Path],
         source_encoding: str,
         source_level: int = 8,
+        target_level: int | None = None,
+        release_level: int | None = None,
         method_parameters: bool = False,
         test_source_roots: Sequence[Path] = (),
         baseline_test_source_roots: Sequence[Path] | None = None,
@@ -1043,12 +1152,26 @@ class PersistentJdtCompileSession:
                 "The product JDT Worker supports source level 8 through 26.",
             )
         self.source_level = int(source_level)
+        effective_target = self.source_level if target_level is None else int(target_level)
+        if effective_target not in SUPPORTED_JAVA_LEVELS or effective_target < self.source_level:
+            raise JdtCompileError(
+                "JDT_TARGET_LEVEL_UNSUPPORTED",
+                "The product JDT Worker supports target level 8 through 26 at or above source level.",
+            )
+        self.target_level = effective_target
+        if release_level is not None and int(release_level) not in SUPPORTED_JAVA_LEVELS:
+            raise JdtCompileError(
+                "JDT_TARGET_PLATFORM_UNSUPPORTED",
+                "The product JDT Worker supports release level 8 through 26.",
+            )
+        self.release_level = int(release_level) if release_level is not None else None
         self.method_parameters = bool(method_parameters)
         self.processor_entries = tuple(
             path.expanduser().resolve(strict=True) for path in processor_entries
         )
         self.java_agents = tuple(java_agents)
-        self._lombok = LombokConfigurationInputs(self.root, enabled=bool(self.java_agents), java_agents=self.java_agents)
+        lombok = tuple(a for a in self.java_agents if a.endswith("=ECJ"))
+        self._lombok = LombokConfigurationInputs(self.root, enabled=bool(lombok), java_agents=lombok)
         self._processor_inputs = ProcessorFileInputs()
         self.module_name = module_name
         self.module_descriptor = module_descriptor
@@ -1179,21 +1302,25 @@ class PersistentJdtCompileSession:
                             "The saved JDT workspace is unavailable.",
                         )
                     if build_on_reuse:
-                        self._synchronize_persisted_sources()
+                        with observation.measure("source_prepare"):
+                            self._synchronize_persisted_sources()
                     else:
-                        self._restore_persisted_source_map()
+                        with observation.measure("source_prepare"):
+                            self._restore_persisted_source_map()
                 else:
                     self.root.mkdir(parents=True, exist_ok=False, mode=0o700)
-                    self._materialize_sources()
+                    with observation.measure("source_prepare"):
+                        self._materialize_sources()
                 worker_start = time.monotonic()
                 self.startup_timings = {"workspace_ms": round((worker_start - phase_start) * 1000, 1)}
-                client = self._start_worker(reuse_workspace=reuse_workspace)
+                with observation.measure("worker_start"):
+                    client = self._start_worker(reuse_workspace=reuse_workspace)
                 self.startup_timings["worker_start_ms"] = round((time.monotonic() - worker_start) * 1000, 1)
                 with self._state_lock:
                     self._client = client
                 self._lombok.generated_roots = self._generated_source_origins()
                 self._processor_inputs.configure(self._processor_input_scopes())
-                self._configure_processor_source_paths(client)
+                self._configure_processor_resources(client)
                 self._declared_inputs.refresh()
                 self._lombok.refresh(client, self._source_map, force=True)
                 config_changed = self._lombok.dirty | self._processor_inputs.refresh(self._source_map)
@@ -1240,6 +1367,7 @@ class PersistentJdtCompileSession:
                 if client is not None:
                     client.force_close()
                 self._source_map.clear()
+                report.worker_failed(self.root / "worker.stderr.log")
                 shutil.rmtree(self.root, ignore_errors=True)
                 raise
 
@@ -1392,7 +1520,7 @@ class PersistentJdtCompileSession:
             touched.extend(self._source_map[source].relative_to(self.private_project).as_posix()
                            for source in self._lombok.dirty if source in self._source_map)
             touched = list(dict.fromkeys(touched))
-            if touched:
+            if touched or self.generation_pending:
                 if self._declared_inputs.dirty:
                     payload = base64.b64encode("\n".join(sorted(self._declared_inputs.dirty)).encode()).decode()
                     response = self._client.command("INVALIDATE_PROCESSORS\t" + payload)
@@ -1542,25 +1670,29 @@ class PersistentJdtCompileSession:
     def _processor_input_scopes(self) -> dict[Path, dict]:
         return {self.private_project: self.processor_options} if self.processor_entries else {}
 
-    def _processor_source_scopes(self) -> dict[Path, tuple[Path, ...]]:
+    def _processor_resource_scopes(self):
         roots = self.workspace_source_roots() if self.processor_source_roots is None else self.processor_source_roots
-        return {self.private_project: roots} if self.processor_entries else {}
+        return {self.private_project: (roots, ())} if self.processor_entries else {}
 
-    def _configure_processor_source_paths(self, client) -> None:
-        scopes = self._processor_source_scopes()
+    def _configure_processor_resources(self, client) -> None:
+        scopes = self._processor_resource_scopes()
         if not scopes:
             return
         encode = lambda value: base64.b64encode(str(value).encode("utf-8")).decode("ascii")
         mapping = self.root / "apt-source-paths.txt"
-        mapping.write_text("".join(encode(project.name) + "\n" + "".join(
-            encode(project.name) + "\t" + encode(root) + "\n" for root in roots)
-            for project, roots in scopes.items()), encoding="utf-8")
+        lines = []
+        for project, (sources, outputs) in scopes.items():
+            name = encode(project.name)
+            lines.append(name)  # An explicitly empty source path must stay empty.
+            lines.extend(f"{name}\t{encode(root)}" for root in sources)
+            lines.extend(f"{name}\t{encode(root)}\tCLASS_OUTPUT" for root in outputs)
+        mapping.write_text("\n".join(lines) + "\n", encoding="utf-8")
         result = client.command("APT_SOURCE_PATH\t" + encode(mapping))
         if result.get("ok") is not True:
             raise JdtCompileError("APT_SOURCE_PATH_FAILED", result.get("message", "Cannot configure processor source paths."))
 
-    def _processor_source_reads(self, client) -> dict:
-        scopes = self._processor_source_scopes()
+    def _processor_resource_reads(self, client) -> dict:
+        scopes = self._processor_resource_scopes()
         if not scopes:
             return {}
         result = client.command("APT_SOURCE_INPUTS")
@@ -1976,11 +2108,15 @@ class PersistentJdtCompileSession:
             self.source_encoding,
             "--source-level",
             str(self.source_level),
+            "--target-level",
+            str(self.target_level),
             "--parameters",
             "true" if self.method_parameters else "false",
             "--instrumentation",
             "enabled",
         ]
+        if self.release_level is not None:
+            command.extend(["--release", "true"])
         if processor_file is not None:
             command.extend(["--apt-processors-file", str(processor_file)])
         if self.processor_names or self.processor_options:
@@ -2068,6 +2204,18 @@ class PersistentJdtCompileSession:
         )
         return client
 
+    generation_pending = False
+
+    @staticmethod
+    def _build_frame(client, kind, touched_sources, batch=""):
+        command = f"BUILD\t{kind}" + batch
+        if touched_sources:
+            command += "\t" + "\t".join(
+                base64.b64encode(path.encode("utf-8")).decode("ascii")
+                for path in touched_sources
+            )
+        return client.command(command)
+
     def _build(
         self,
         kind: str,
@@ -2094,14 +2242,10 @@ class PersistentJdtCompileSession:
             len(touched_sources), lambda: json.dumps(self._saved_build_states(), ensure_ascii=True),
         )
         try:
-            command = f"BUILD\t{kind}"
-            if touched_sources:
-                command += "\t" + "\t".join(
-                    base64.b64encode(path.encode("utf-8")).decode("ascii")
-                    for path in touched_sources
-                )
-            frame = client.command(command)
+            with observation.measure("jdt_compile"):
+                frame = self._build_frame(client, kind, touched_sources)
         except JdtCompileError as error:
+            report.worker_failed(self.root / "worker.stderr.log")
             log_diagnostic(logger, logging.ERROR, "jdt.build.failed build_id=%s error_code=%s", build_id, error.error_code)
             self._poison(error.error_code)
             raise
@@ -2189,7 +2333,7 @@ class PersistentJdtCompileSession:
             self._last_compile_error_count = error_count if not compile_ok else 0
         try:
             self._lombok.built(client)
-            self._processor_inputs.built(self._processor_source_reads(client))
+            self._processor_inputs.built(self._processor_resource_reads(client))
             self._declared_inputs.built()
             if not self._save_workspace_locked(client):
                 raise JdtCompileError(
@@ -2333,6 +2477,9 @@ __all__ = [
     "PersistentJdtCompileSession",
     "discover_java8_system_entries",
     "discover_target_system_entries",
+    "ct_sym_release_supported",
+    "ct_sym_modules",
+    "resolve_compile_platform",
     "select_target_system_home",
     "resource_tree_fingerprint",
 ]

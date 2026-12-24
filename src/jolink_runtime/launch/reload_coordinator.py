@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+from ..diagnostics import report
 from ..core.models import RuntimeResult
 
 
@@ -24,6 +25,19 @@ class BackgroundReloadCoordinator:
         operation: Callable[[], RuntimeResult],
     ) -> threading.Thread:
         def run() -> None:
+            with report.operation(getattr(reload_attempt, "operation", "reload"), reload_attempt.attempt_id) as evidence:
+                execute(evidence)
+
+        def diagnose(evidence, data, error=None):
+            if data.get("launch_error"):
+                return  # The replacement JVM owns the failure; restart_reason only explains the fallback.
+            details = getattr(project_session, "compile_details", None)
+            if report.update_result(evidence, data, details):
+                return
+            if data.get("applied") is False:
+                evidence.attach(data, details, message=error)
+
+        def execute(evidence):
             result: RuntimeResult | None = None
             try:
                 with update_lock:
@@ -43,6 +57,8 @@ class BackgroundReloadCoordinator:
                         )
                         return
                     result = operation()
+                    if not result.ok or result.data.get("restart_reason") == "HOT_SWAP_REJECTED":
+                        diagnose(evidence, result.data, result.error)
                     project_session.record_reload_result(
                         reload_attempt,
                         {
@@ -83,6 +99,7 @@ class BackgroundReloadCoordinator:
                         ],
                         "post_apply_error_type": type(error).__name__,
                     }
+                diagnose(evidence, payload)
                 project_session.record_reload_result(reload_attempt, payload)
                 if project_session.active_reload is reload_attempt:
                     project_session.finish_reload(

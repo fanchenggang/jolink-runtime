@@ -619,6 +619,7 @@ class JavaProjectSession:
         self._jdt_bootstrap_ms: float | None = None
         self._jdt_bootstrap_reused = False
         self._jdt_bootstrap_build_kind: str | None = None
+        self.compile_details: dict = {}
         self._jdt_workspace_lease: Any | None = None
         self._reload_worker: threading.Thread | None = None
         self._retained_directories: set[Path] = set()
@@ -731,6 +732,8 @@ class JavaProjectSession:
     def record_successful_startup(self, duration_ms: float) -> None:
         with self._lock:
             self._last_successful_startup_ms = max(0.0, float(duration_ms))
+            if app := self.compile_details.get("environment", {}).get("application_jvm"):
+                app["started"] = True
 
     def record_generation_preparation(
         self,
@@ -923,6 +926,7 @@ class JavaProjectSession:
                 })
             return {
                 "compile_ready": self.compile_ready,
+                **({"compile_details": self.compile_details} if self.compile_details else {}),
                 **({"compile_backend": self.compile_session.strategy}
                    if getattr(self.compile_session, "strategy", None) else {}),
                 "jdt_bootstrap_state": self.jdt_bootstrap_state,

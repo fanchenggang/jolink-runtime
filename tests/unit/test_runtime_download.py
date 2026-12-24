@@ -11,7 +11,160 @@ from urllib.error import HTTPError
 import pytest
 
 from jolink_runtime.launch import runtime_download
-from jolink_runtime.launch.jdt_compile_session import JdtCandidate
+from jolink_runtime.launch.jdt_compile_session import JdtCandidate, JdtCompileError
+
+
+@contextmanager
+def responses(*steps):
+    """Real HTTP, including clean EOF before the declared end of a response."""
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            index = len(requests)
+            requests.append((self.path, self.headers.get("Range")))
+            status, headers, body = steps[min(index, len(steps) - 1)]
+            self.send_response(status)
+            for key, value in headers.items():
+                self.send_header(key, str(value))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", requests
+        finally:
+            server.shutdown()
+            worker.join(2)
+
+
+def test_silent_short_read_resumes_exact_offset(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("JOLINK_DOWNLOAD_MIRROR", "official")
+    body = b"prefix" * 11000 + b"tail"
+    path = tmp_path / "worker.zip"
+    split = len(body) - 4
+    with responses(
+        (200, {"Content-Length": len(body)}, body[:split]),
+        (206, {"Content-Range": f"bytes {split}-{len(body)-1}/{len(body)}", "Content-Length": 4}, b"tail"),
+    ) as (url, requests):
+        digest = runtime_download.download_file(url, path, mirror_path=None)
+    assert requests == [("/", None), ("/", f"bytes={split}-")]
+    assert path.read_bytes() == body
+    assert digest == hashlib.sha256(body).hexdigest()
+    assert f"expected_bytes={len(body)}" in caplog.text
+    assert f"received_bytes={split}" in caplog.text
+
+
+@pytest.fixture
+def fast_retries(monkeypatch):
+    monkeypatch.setattr(runtime_download, "_wait_for_retry", lambda: None)
+    monkeypatch.setenv("JOLINK_DOWNLOAD_MIRROR", "official")
+
+
+@pytest.mark.parametrize("range_reply", [
+    (200, {"Content-Length": 6}, b"abcdef"),  # ignored Range
+    (416, {}, b""),
+    (206, {"Content-Range": "bytes 2-5/6"}, b"cdef"),  # wrong start
+    (206, {"Content-Range": "bytes 3-6/7"}, b"defg"),  # different total
+    (206, {"Content-Range": "bytes 3-5/6", "Content-Length": 4}, b"defg"),
+    (206, {}, b"def"),
+])
+def test_refused_or_invalid_range_restarts_cleanly(tmp_path, fast_retries, range_reply):
+    target = tmp_path / "bundle"
+    with responses(
+        (200, {"Content-Length": 6}, b"old"), range_reply,
+        (200, {"Content-Length": 6}, b"abcdef"),
+    ) as (url, requests):
+        runtime_download.download_file(url, target, mirror_path=None,
+                                       expected_sha256=hashlib.sha256(b"abcdef").hexdigest())
+    assert target.read_bytes() == b"abcdef"
+    assert requests == [("/", None), ("/", "bytes=3-")] + ([] if range_reply[0] == 200 else [("/", None)])
+
+
+def test_resume_again_after_partial_tail_and_lost_connection(tmp_path, fast_retries):
+    target = tmp_path / "worker"
+    with responses(
+        (200, {"Content-Length": 6}, b"ab"),
+        (206, {"Content-Range": "bytes 2-5/6", "Content-Length": 4}, b"cd"),
+        (503, {}, b""),
+        (206, {"Content-Range": "bytes 4-5/6"}, b"ef"),
+    ) as (url, requests):
+        runtime_download.download_file(url, target, mirror_path=None,
+                                       expected_sha256=hashlib.sha256(b"abcdef").hexdigest())
+    assert target.read_bytes() == b"abcdef"
+    assert [r for _, r in requests] == [None, "bytes=2-", "bytes=4-", "bytes=4-"]
+
+
+def test_no_invalid_prefix_is_published_or_shared_across_sources(tmp_path, fast_retries, monkeypatch, caplog):
+    path = tmp_path / "core.jar"
+    sha = hashlib.sha256(b"good").hexdigest()
+    with responses(
+        (200, {"Content-Length": 4}, b"ba"),
+        (206, {"Content-Range": "bytes 2-3/4"}, b"dd"),
+        (200, {}, b"<html>denied</html>"),
+        (200, {}, b"good"),
+    ) as (base, requests):
+        monkeypatch.setenv("JOLINK_DOWNLOAD_MIRROR", base + "/mirror")
+        assert runtime_download.download_file(base + "/official", path, mirror_path="core.jar",
+                                              expected_sha256=sha) == sha
+    assert path.read_bytes() == b"good"
+    assert requests == [("/mirror/core.jar", None), ("/mirror/core.jar", "bytes=2-"),
+                        ("/mirror/core.jar", None), ("/official", None)]
+    assert "phase=checksum" in caplog.text and f"expected_sha256={sha}" in caplog.text
+    assert "actual_sha256=" + hashlib.sha256(b"badd").hexdigest() in caplog.text
+
+
+def test_unrequested_partial_and_terminal_bad_hash(tmp_path, fast_retries):
+    with responses(
+        (206, {"Content-Range": "bytes 0-2/6"}, b"abc"),
+        (200, {}, b"bad"),
+    ) as (base, requests):
+        with pytest.raises(runtime_download.DownloadIntegrityError):
+            runtime_download.download_file(base, tmp_path/"archive", mirror_path=None,
+                                           expected_sha256=hashlib.sha256(b"abc").hexdigest())
+    assert len(requests) == 2
+
+
+def test_short_transfer_budget_is_bounded(tmp_path, fast_retries):
+    with responses(
+        (200, {"Content-Length": 6}, b"abc"),
+        (206, {"Content-Range": "bytes 3-5/6"}, b""),
+        (206, {"Content-Range": "bytes 3-5/6"}, b""),
+        (206, {"Content-Range": "bytes 3-5/6"}, b""),
+        (200, {"Content-Length": 6}, b"abc"),
+    ) as (base, requests):
+        with pytest.raises(http.client.HTTPException, match="length mismatch"):
+            runtime_download.download_file(base, tmp_path / "broken", mirror_path=None)
+    assert [r for _, r in requests] == [None, "bytes=3-", "bytes=3-", "bytes=3-", None]
+
+
+def test_resume_enforces_limit_on_combined_bytes(tmp_path, fast_retries):
+    with responses(
+        (200, {"Content-Length": 6}, b"abc"),
+        (206, {"Content-Range": "bytes 3-5/6"}, b"def"),
+    ) as (base, requests):
+        with pytest.raises(ValueError, match="download limit"):
+            runtime_download.download_file(base, tmp_path / "jar", mirror_path=None, max_bytes=5)
+    assert len(requests) == 2
+
+
+def test_bad_jdt_digest_never_installs_a_jar(tmp_path, fast_retries):
+    with responses((200, {}, b"wrong")) as (base, requests):
+        lock = {
+            "repository_url": base,
+            "artifacts": [{"filename": "core.jar", "sha256": hashlib.sha256(b"good").hexdigest()}],
+        }
+        root = tmp_path / "candidate"
+        with pytest.raises(JdtCompileError) as error:
+            JdtCandidate._install_product_candidate(lock, product_root=root, legacy_roots=())
+    assert len(requests) == 2
+    assert error.value.error_code == "JDT_CANDIDATE_INTEGRITY_MISMATCH"
+    assert not root.exists() and not list(tmp_path.rglob("*.jar"))
 
 
 def test_jdk_source_archive_uses_exact_mirror_path_without_os_guess(monkeypatch):
@@ -165,19 +318,24 @@ def test_eclipse_mirror_keeps_full_repository_path(tmp_path, monkeypatch):
         "https://download.eclipse.org/" + suffix,
         tmp_path / "core.jar",
         artifact="core.jar",
+        expected_sha256=hashlib.sha256(b"bundle").hexdigest(),
     )
     assert sha == hashlib.sha256(b"bundle").hexdigest()
     assert requests == [runtime_download.JOLINK_MIRROR + "/" + suffix]
 
 
 @pytest.mark.parametrize(
-    ("tuna_status", "jolink_status"), [(200, 200), (403, 200), (404, 503)]
+    ("first_status", "second_status"), [(200, 200), (403, 200), (404, 503), (503, 404)]
 )
-@pytest.mark.parametrize("kind", ["jdk", "jre", "eclipse"])
+@pytest.mark.parametrize(
+    ("kind", "first", "second"),
+    [("jre", "jolink", "tuna"), ("jdk", "tuna", "jolink"), ("eclipse", "tuna", "jolink")],
+)
 def test_real_http_cn_source_order(
-    tmp_path, monkeypatch, caplog, tuna_status, jolink_status, kind
+    tmp_path, monkeypatch, caplog, fast_retries, first_status, second_status, kind, first, second
 ):
-    with download_server(tuna_status=tuna_status, jolink_status=jolink_status) as (
+    statuses = {first: first_status, second: second_status}
+    with download_server(tuna_status=statuses["tuna"], jolink_status=statuses["jolink"]) as (
         base,
         requests,
     ):
@@ -195,15 +353,18 @@ def test_real_http_cn_source_order(
         sha = runtime_download.download_file(
             base + "/official", destination, mirror_path=relative
         )
-        expected = [tuna]
-        if tuna_status != 200:
-            expected.append("/jolink/" + relative)
-            assert "source=tuna" in caplog.text and "next=jolink" in caplog.text
-            if jolink_status != 200:
-                if jolink_status == 503:
-                    expected.append("/jolink/" + relative)
-                expected.append("/official")
-                assert "source=jolink" in caplog.text and "next=official" in caplog.text
+        paths = {"tuna": tuna, "jolink": "/jolink/" + relative, "official": "/official"}
+        expected = [paths[first]]
+        if first_status == 503:
+            expected.append(paths[first])
+        if first_status != 200:
+            expected.append(paths[second])
+            assert f"fallback source={first}" in caplog.text and f"next={second}" in caplog.text
+            if second_status == 503:
+                expected.append(paths[second])
+            if second_status != 200:
+                expected.append(paths["official"])
+                assert f"fallback source={second}" in caplog.text and "next=official" in caplog.text
         assert requests == expected
         assert sha == hashlib.sha256(b"pinned official bytes").hexdigest()
 
@@ -232,11 +393,11 @@ def test_cn_runtime_paths_keep_pinned_filename(monkeypatch, platform, arch, syst
     monkeypatch.setenv("JOLINK_DOWNLOAD_MIRROR", "cn")
     sources = runtime_download._download_sources(official, relative)
     assert sources == [
+        ("jolink", runtime_download.JOLINK_MIRROR + "/" + relative),
         (
             "tuna",
             f"{runtime_download.TUNA_MIRROR}/Adoptium/{lock['version'].split('.')[0]}/{lock['image_type']}/{arch}/{system}/{name}",
         ),
-        ("jolink", runtime_download.JOLINK_MIRROR + "/" + relative),
         ("official", official),
     ]
 

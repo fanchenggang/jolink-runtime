@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from . import compile_observation as observation
 from .configuration_inputs import build_configuration_stamps
 
 
@@ -108,12 +109,14 @@ class ProbeConfiguration:
                      and not any(Path(path).is_relative_to(root) for root in source_roots))
         return final
 
-    def bind(self, model, *, native=()):
+    def bind(self, model, *, native=(), modules=None):
         """Both launch and tests retain newly discovered paths and their baseline."""
         native = tuple(native)
         inputs = tuple(dict.fromkeys((*model.configuration_inputs,
             *(Path(path) for item in native for path in item.get("configurationStamps", {})))))
-        return replace(model, configuration_inputs=inputs,
+        facts = observation.probe_facts(model, model.modules if modules is None else modules,
+                                        native[0] if native else {}, self.build_system)
+        return replace(model, configuration_inputs=inputs, compile_environment=facts,
                        configuration_stamps=self.finish(inputs, native=native))
 
 
@@ -123,15 +126,9 @@ def recorded_probe_inputs(cache_path, key, schema):
         raw = json.loads(Path(cache_path).read_text(encoding="utf-8"))
         values = raw.get(key) if isinstance(raw, dict) else None
         paths = tuple(Path(name) for name in values if Path(name).is_absolute()) if isinstance(values, dict) else ()
-        if schema and raw.get("schema") == schema:
+        if raw.get("schema") == schema:
             plan = raw.get("world") or raw.get("jdt_plan") or {}
-            for module in plan.get("modules", ()):
-                if choice := module.get("gradle_selection"):
-                    return paths, choice
+            return paths, plan.get("backend_selection")
         return paths, None
     except (OSError, ValueError, TypeError, AttributeError):
         return (), None
-
-
-def recorded_configuration_inputs(cache_path, key):
-    return recorded_probe_inputs(cache_path, key, None)[0]

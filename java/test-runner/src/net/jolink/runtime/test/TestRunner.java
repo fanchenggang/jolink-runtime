@@ -30,7 +30,7 @@ import java.util.Set;
 import java.util.LinkedHashSet;
 import java.util.Properties;
 
-/** Isolated Java 8 runner for explicit JUnit 4/5 class and method selectors. */
+/** Isolated Java 8 runner for explicit JUnit and TestNG class and method selectors. */
 public final class TestRunner {
     private static final int MAX_FAILURES = 8;
     private static final int MAX_TEXT = 8 * 1024;
@@ -66,9 +66,39 @@ public final class TestRunner {
         return value.isEmpty() ? new String[0] : value.split("\\s*,\\s*");
     }
 
-    private static void requireNoJUnit4Listeners() {
-        if (optionValues("junit4_listeners").length != 0)
-            throw new IllegalArgumentException("This Maven provider listener configuration requires JUnit 4.");
+    // One JVM per execution. Keep class declarations, not live listener instances.
+    private static final List<Class<?>> JUNIT4_LISTENERS = new ArrayList<>();
+    private static final List<Class<?>> TESTNG_LISTENERS = new ArrayList<>();
+
+    private static Class<?> listenerType(String framework, String provider, String type,
+                                         ClassLoader loader) throws ClassNotFoundException {
+        if (provider.equals(framework)) return Class.forName(type, false, loader);
+        if ("auto".equals(framework)) {
+            try {
+                return Class.forName(type, false, loader);
+            } catch (ClassNotFoundException absent) {
+                // Mixed classpaths need not contain every provider.
+            }
+        }
+        return null;
+    }
+
+    private static void resolveListeners(String framework, ClassLoader loader) throws ClassNotFoundException {
+        String[] names = optionValues("listeners");
+        if (names.length == 0) return;
+        Class<?> junit = listenerType(framework, "junit4", "org.junit.runner.notification.RunListener", loader);
+        Class<?> testng = listenerType(framework, "testng", "org.testng.ITestNGListener", loader);
+        Set<String> seen = new LinkedHashSet<>();
+        for (String name : names) {
+            if (!seen.add(name)) continue;
+            Class<?> type = Class.forName(name, false, loader);
+            boolean forJUnit = junit != null && junit.isAssignableFrom(type);
+            boolean forTestNG = testng != null && testng.isAssignableFrom(type);
+            if (!forJUnit && !forTestNG)
+                throw new IllegalArgumentException("Invalid listener for " + framework + ": " + name);
+            if (forJUnit) JUNIT4_LISTENERS.add(type);
+            if (forTestNG) TESTNG_LISTENERS.add(type);
+        }
     }
 
     private TestRunner() {
@@ -102,8 +132,11 @@ public final class TestRunner {
                 }
             }
             configureProjectClasspath(Paths.get(classpathFile));
+            TEST_OPTIONS.setProperty("report_directory", Paths.get(classpathFile).toAbsolutePath()
+                    .resolveSibling("test-output").toString());
             ClassLoader loader = ClassLoader.getSystemClassLoader();
             Thread.currentThread().setContextClassLoader(loader);
+            resolveListeners(framework, loader);
             String order = options.get("run-order");
             DISCOVERY_ONLY = "discover".equals(options.get("mode"));
             Result result = DISCOVERY_ONLY ? discoverSelected(selectors, loader) : runSelected(selectors, loader, framework, order);
@@ -184,7 +217,6 @@ public final class TestRunner {
     }
 
     private static Result runJUnit3(List<String> selectors, ClassLoader loader) throws Exception {
-        requireNoJUnit4Listeners();
         if (optionValues("groups").length != 0 || optionValues("excluded_groups").length != 0)
             throw new IllegalArgumentException("JUnit 3 does not support JUnit category filters.");
         Class<?> test = Class.forName("junit.framework.Test", true, loader);
@@ -243,9 +275,9 @@ public final class TestRunner {
         Class<?> coreType = Class.forName(
                 "org.junit.runner.JUnitCore", true, loader);
         Object core = coreType.getConstructor().newInstance();
-        for (String name : optionValues("junit4_listeners")) {
+        for (Class<?> registered : JUNIT4_LISTENERS) {
             Class<?> type = Class.forName("org.junit.runner.notification.RunListener", true, loader);
-            Object listener = Class.forName(name, true, loader).asSubclass(type).getConstructor().newInstance();
+            Object listener = registered.getConstructor().newInstance();
             coreType.getMethod("addListener", type).invoke(core, listener);
         }
         if (!DISCOVERY_ONLY) {
@@ -320,7 +352,6 @@ public final class TestRunner {
 
     private static Result runJUnit5(
             List<String> selectors, ClassLoader loader) throws Exception {
-        requireNoJUnit4Listeners();
         Class<?> builderType = Class.forName(
                 "org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder",
                 true, loader);
@@ -527,7 +558,6 @@ public final class TestRunner {
 
     private static Result runTestNG(
             List<String> selectors, ClassLoader loader) throws Exception {
-        requireNoJUnit4Listeners();
         Class<?> testngType = Class.forName("org.testng.TestNG", true, loader);
         Class<?> suiteType = Class.forName(
                 "org.testng.xml.XmlSuite", true, loader);
@@ -598,12 +628,14 @@ public final class TestRunner {
             .invoke(testng, TEST_OPTIONS.getProperty("groups"));
         if (TEST_OPTIONS.containsKey("excluded_groups")) testngType.getMethod("setExcludedGroups", String.class)
             .invoke(testng, TEST_OPTIONS.getProperty("excluded_groups"));
-        try {
-            testngType.getMethod("setUseDefaultListeners", boolean.class)
-                    .invoke(testng, false);
-        } catch (NoSuchMethodException ignored) {
-            // Older supported TestNG versions may omit this presentation option.
-        }
+        // Keep reports in the attempt, not in the user's working directory.
+        testngType.getMethod("setOutputDirectory", String.class).invoke(testng, TEST_OPTIONS.getProperty("report_directory"));
+        testngType.getMethod("setUseDefaultListeners", boolean.class)
+                .invoke(testng, Boolean.parseBoolean(TEST_OPTIONS.getProperty("use_default_listeners")));
+        // TestNG dispatches every listener interface itself, including early
+        // annotation transformers. Keep joLink's result collector independent.
+        if (!TESTNG_LISTENERS.isEmpty())
+            testngType.getMethod("setListenerClasses", List.class).invoke(testng, TESTNG_LISTENERS);
         testngType.getMethod("addListener", Object.class)
                 .invoke(testng, listener);
         testngType.getMethod("setXmlSuites", List.class)
@@ -931,6 +963,8 @@ public final class TestRunner {
     private static String hello(String token, String runId) {
         return "{\"event\":\"runner_ready\",\"token\":" + json(token)
                 + ",\"test_run_id\":" + json(runId)
+                + ",\"java_home\":" + json(System.getProperty("java.home"))
+                + ",\"java_version\":" + json(System.getProperty("java.version"))
                 + ",\"output_encoding\":" + json(outputEncoding()) + "}";
     }
 

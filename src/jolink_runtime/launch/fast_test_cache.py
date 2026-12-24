@@ -8,22 +8,24 @@ import os
 from pathlib import Path
 import uuid
 
+from . import compile_observation as observation
 from .jdt_workspace_store import JdtWorkspaceStore, jolink_cache_root
 from .test_build_world import JavaTestBuildWorld
 from .gradle_module_world import dormant_language_roots, mixed_sources_present
 from .toolchain import JavaToolchainCandidate
 from .idea_environment import same_build_preferences
-from .gradle_probe import environment_input_stamps as _environment_inputs
 from .configuration_inputs import (
+    environment_input_stamps as _environment_inputs,
     configuration_file_stamps,
     maven_configuration_files,
     preparation_stamps,
     module_preparation_fields,
 )
-from .probe_configuration import recorded_configuration_inputs, recorded_probe_inputs
+from .probe_configuration import recorded_probe_inputs
+from .lombok_agent import cached_agent_ready
 
 def _schema(build_system):
-    return "jolink.fast-test-world.v42" if build_system == "maven" else "jolink.fast-test-world.v34"
+    return "jolink.fast-test-world.v49" if build_system == "maven" else "jolink.fast-test-world.v42"
 
 
 def _paths(values) -> tuple[Path, ...]:
@@ -78,11 +80,8 @@ class FastTestCache:
             return JdtWorkspaceStore(windows_workspace_root("fm" if build_system == "maven" else "fg"))
         return JdtWorkspaceStore(self._directory(project, build_system) / "workspace")
 
-    def configuration_inputs(self, project: Path, build_system: str) -> tuple[Path, ...]:
-        return recorded_configuration_inputs(self._directory(project, build_system) / "build-world.json", "inputs")
-
-    def gradle_probe_inputs(self, project):
-        return recorded_probe_inputs(self._directory(project, "gradle") / "build-world.json", "inputs", _schema("gradle"))
+    def probe_inputs(self, project, system):
+        return recorded_probe_inputs(self._directory(project, system) / "build-world.json", "inputs", _schema(system))
 
     def is_current(self, project: Path, build_system: str, *, build_preferences=None) -> bool:
         path = self._directory(project, build_system) / "build-world.json"
@@ -107,10 +106,14 @@ class FastTestCache:
                 self.last_miss_reason = reason
                 return None
             world = raw["world"]
+            if not cached_agent_ready(world["compilation_configuration"], world.get("backend_selection")):
+                return None
             toolchain = raw["build_jdk"]
             cached = (
                 JavaTestBuildWorld(
                     compilation_configuration=dict(world["compilation_configuration"]),
+                    compile_environment=dict(world.get("compile_environment", {})),
+                    backend_selection=world.get("backend_selection"),
                     configuration_stamps=dict(raw["inputs"]),
                     preparation_baseline=raw["preparation_stamps"],
                     build_preferences=dict(raw["build_preferences"]),
@@ -142,6 +145,8 @@ class FastTestCache:
                     target_java_home=Path(world["target_java_home"]),
                     source_encoding=world["source_encoding"],
                     source_level=int(world["source_level"]),
+                    target_level=int(world["target_level"]) if world.get("target_level") is not None else None,
+                    release_level=int(world["release_level"]) if world.get("release_level") is not None else None,
                     generated_source_directory=Path(world["generated_source_directory"])
                         if world.get("generated_source_directory") else None,
                     processor_source_roots=_paths(world["processor_source_roots"])
@@ -149,6 +154,7 @@ class FastTestCache:
                     method_parameters=bool(world["method_parameters"]),
                     processor_entries=_paths(world["processor_entries"]),
                     java_agents=tuple(world["java_agents"]),
+                    lombok_entries=_paths(world.get("lombok_entries", ())),
                     extra_worker_jvm_arguments=tuple(world["extra_worker_jvm_arguments"]),
                     test_java_executable=Path(world["test_java_executable"]),
                     test_framework=world.get("test_framework"),
@@ -195,6 +201,8 @@ class FastTestCache:
             },
             "world": {
                 "compilation_configuration": world.compilation_configuration,
+                "compile_environment": world.compile_environment,
+                "backend_selection": world.backend_selection,
                 "project_root": str(world.project_root), "module_root": str(world.module_root),
                 "main_source_roots": values(world.main_source_roots),
                 "test_source_roots": values(world.test_source_roots),
@@ -205,12 +213,14 @@ class FastTestCache:
                 "resource_roots": values(world.resource_roots),
                 "target_java_home": str(world.target_java_home),
                 "source_encoding": world.source_encoding, "source_level": world.source_level,
+                "target_level": world.target_level, "release_level": world.release_level,
                 "generated_source_directory": str(world.generated_source_directory)
                     if world.generated_source_directory is not None else None,
                 "processor_source_roots": values(world.processor_source_roots)
                     if world.processor_source_roots is not None else None,
                 "method_parameters": world.method_parameters,
                 "processor_entries": values(world.processor_entries), "java_agents": list(world.java_agents),
+                "lombok_entries": values(world.lombok_entries),
                 "extra_worker_jvm_arguments": list(world.extra_worker_jvm_arguments),
                 "test_java_executable": str(world.test_java_executable),
                 "test_framework": world.test_framework,
@@ -288,6 +298,7 @@ class FastTestCache:
                 snapshot.get("build_preferences"), build_preferences, build_system, project,
                 snapshot.get("selected_build_home") or snapshot.get("build_jdk", {}).get("home"),
             ):
+                observation.cache_check(snapshot.get("build_preferences"), build_preferences)
                 return "build_preferences_changed"
             prepared = preparation_stamps(
                 snapshot.get("preparation_inputs", ()),

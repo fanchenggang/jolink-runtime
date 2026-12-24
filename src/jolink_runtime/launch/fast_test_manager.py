@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import os
-import shlex
 import shutil
 import tempfile
 import threading
@@ -17,6 +16,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
 
+from ..diagnostics import report
+from . import compile_observation as observation
 from .contracts import BuildOperationSpec
 from .controller import LaunchPipelineFailure
 from .compiler_profile import (
@@ -30,7 +31,8 @@ from .configuration_inputs import maven_configuration_files, maven_environment_r
 from .build_log import redacted_build_log_tail as _redacted_build_log_tail
 from .gradle_native_session import GradleNativeSession
 from .native_compile_session import NativeCompileSession
-from .maven_native_session import attach_maven_native
+from .maven_native_session import maven_backend, maven_modules
+from .maven_upstreams import prepare_upstreams as prepare_maven_upstreams, consumer_snapshot
 from .maven_reactor_plugins import run_reactor_probe
 from .maven_test_post import MavenTestPost
 from .maven_compiler_policy import jdt_preference
@@ -61,10 +63,12 @@ from .jdt_compile_session import (
     SUPPORTED_JAVA_LEVELS,
     JdtCompileError,
     PersistentJdtCompileSession,
+    resolve_compile_platform,
     select_target_system_home,
 )
 from .maven import MavenBuildSystemAdapter, MavenModule, MavenResolutionError, MavenWorkspace
-from .maven_probe import MavenProbeError, ProductMavenProbe, REQUESTED_TEST_PROPERTIES
+from .maven_cli import maven_offline
+from .maven_probe import MavenProbeError, ProductMavenProbe
 from .gradle_diagnostics import gradle_next_step, run_gradle_probe
 from .gradle_probe import (
     GradleProbeError,
@@ -76,7 +80,8 @@ from .gradle_probe import (
     gradle_configuration_inputs,
 )
 from .gradle_module_world import GradleModuleError
-from .gradle_backend import remember_choice, verify_gradle_backend
+from .gradle_backend import remember_choice
+from .compiler_backend import backend_selection, compile_details, temporary_fallback, verify_backend
 from .gradle_test_build_world import (
     GradleBuildWorldError,
     create_gradle_test_build_world,
@@ -133,6 +138,8 @@ class _FastTestProject:
     test_post: MavenTestPost | None = None
     merged_test_module: MergedTestModule | None = None
     configuration_snapshot: dict[str, Any] = field(default_factory=dict)
+    compile_details: dict = field(default_factory=dict)
+    compile_environment: dict = field(default_factory=dict)
     skipped_compiler_checks: tuple[str, ...] = ()
     skipped_build_steps: tuple[str, ...] = ()
     test_executions: tuple[dict[str, Any], ...] = ()
@@ -181,6 +188,7 @@ class TestAttempt:
     post_test_ms: float | None = None
     compiled_source_count: int | None = None
     compile_backend: str | None = None
+    compile_details: dict = field(default_factory=dict)
     compiled_source_units: tuple[str, ...] = ()
     result: dict[str, Any] | None = None
     output_logs: tuple[TestOutputLog, ...] = ()
@@ -308,6 +316,8 @@ class TestAttempt:
                     "lombok_artifacts",
                 }
             })
+            if diagnostic := self.result.get("diagnostic"):
+                payload["diagnostic"] = report.brief(diagnostic)
             if self.operation in {"compile", "scratch"}:
                 payload.update({k: v for k, v in self.result.items()
                                 if k in {"stage", "exit_code", "javac_ms", "java_ms", "module_path"}})
@@ -328,6 +338,8 @@ class TestAttempt:
         if self.result and ("groups" in self.result or "resolved_location" in self.result or "runnable_tests" in self.result):
             return self.snapshot()
         payload = self.summary()
+        if self.result and "diagnostic" in self.result:
+            payload["diagnostic"] = self.result["diagnostic"]
         if checks := payload.get("skipped_compiler_checks"):
             payload["warnings"] = list(compiler_check_warnings(checks))
         return payload
@@ -336,6 +348,8 @@ class TestAttempt:
         """Detailed result without the compiler's bulk source-file inventory."""
         payload = self.summary()
         payload.pop("next_action", None)
+        if self.compile_details:
+            payload["compile_details"] = self.compile_details
         if self.result is not None:
             payload.update(self.result)
         if self.operation == "discover" and self.state == "completed":
@@ -642,15 +656,27 @@ class FastTestManager:
                 attempt.done.set()
 
     def _execute_attempt(self, attempt: TestAttempt) -> None:
+        with report.operation("fast_test", attempt.test_run_id) as evidence:
+            self._execute_observed(attempt, evidence)
+
+    def _execute_observed(self, attempt, evidence):
+        failure = None
         try:
             queued = time.perf_counter()
-            with self._operation_lock:
+            with self._operation_lock, observation.observe(attempt.compile_details):
+                observation.record(probe_cache_reused=False, cache_reason="miss")
+                observation.environment(test_jvm={"started": False})
                 attempt.phase_ms["lock"] = round((time.perf_counter() - queued) * 1000, 1)
                 attempt.require_not_cancelled()
                 ensure_started = time.monotonic()
                 previous_project = self._project
                 patterns = any(map(class_pattern, attempt.tests))
-                project = self._ensure_project(attempt)
+                try:
+                    project = self._ensure_project(attempt)
+                except Exception:
+                    attempt.bootstrap_ms = round((time.monotonic() - ensure_started) * 1000, 1)
+                    raise
+                attempt.compile_details.update(getattr(project, "compile_details", {}))
                 if getattr(project, "build_jdk", None):
                     attempt.preparation.update(build_java_home=str(project.build_jdk.home),
                                                build_jdk_source=project.build_jdk.source)
@@ -675,7 +701,7 @@ class FastTestManager:
                 attempt.source_scan_ms = round(
                     (time.monotonic() - source_scan_started) * 1000, 1
                 )
-                if selected_sources:
+                if selected_sources or getattr(project.compiler, "generation_pending", False):
                     if attempt.compile_backend in {"gradle_native", "maven_native"}:
                         attempt.compiled_source_count = None
                     attempt.state = "compiling"
@@ -865,7 +891,7 @@ class FastTestManager:
                 if adjustments:
                     attempt.result["not_applied_test_settings"] = adjustments
                     attempt.result["suggested_next_step"] += (
-                        " Tests used development Runner scheduling; native parallel/fork/retry policies were not reproduced.")
+                        " Fast Test used the development Runner instead of the listed Maven execution settings.")
                 checks = getattr(project, "skipped_compiler_checks", ())
                 if checks:
                     attempt.result["skipped_compiler_checks"] = list(checks)
@@ -890,19 +916,14 @@ class FastTestManager:
             MavenResolutionError,
             ProbeConfigurationChanged,
         ) as error:
-            if getattr(error, "context", {}).get("gradle_error_code"):
+            if any(getattr(error, "context", {}).get(key) for key in ("gradle_error_code", "maven_error_code")):
                 # Both compilers failed; the primary diagnostics are JDT's.
                 attempt.compile_backend = None
             if getattr(error, "error_code", "") in {"GRADLE_NATIVE_COMPILE_FAILED", "MAVEN_NATIVE_COMPILE_FAILED",
                                                    "MAVEN_NATIVE_SOURCE_REMOVAL_REQUIRES_CLEAN"}:
                 attempt.compile_backend = error.context["compile_backend"]
                 attempt.compiled_source_count = None
-            attempt.state = (
-                "cancelled"
-                if attempt.cancel_requested
-                else "failed"
-            )
-            attempt.result = {
+            failure = {
                 "ok": False,
                 "passed": False,
                 "error_code": getattr(
@@ -914,23 +935,21 @@ class FastTestManager:
                 **dict(getattr(error, "context", {}) or {}),
                 "suggested_next_step": self._error_next_step(error),
             }
-            if (attempt.result["error_code"] == "TEST_RUNNER_FAILED" and self._project is not None
-                    and attempt.result.get("error_type") in {"java.lang.ClassNotFoundException",
+            if (failure["error_code"] == "TEST_RUNNER_FAILED" and self._project is not None
+                    and failure.get("error_type") in {"java.lang.ClassNotFoundException",
                         "org.junit.platform.launcher.core.DiscoveryIssueException", "org.testng.TestNGException"}
                     and any("." not in value.partition("#")[0] for value in attempt.tests)):
                 hints = selection_hints({str(self._project.module_root): self._project.compiler.test_source_roots},
                                         attempt.retry_arguments())
                 if any(hints["selector_matches"].values()):
-                    attempt.result.update(hints)
-                    attempt.result["suggested_next_step"] = "Inspect the Runner error and selector_matches. Use the qualified selectors for a class lookup failure."
-            if attempt.result["error_code"] == "FAST_COMPILE_JDK_INCOMPATIBLE":
-                attempt.result["retry_arguments"] = attempt.retry_arguments()
+                    failure.update(hints)
+                    failure["suggested_next_step"] = "Inspect the Runner error and selector_matches. Use the qualified selectors for a class lookup failure."
+            if failure["error_code"] == "FAST_COMPILE_JDK_INCOMPATIBLE":
+                failure["retry_arguments"] = attempt.retry_arguments()
             if self._project is not None and not self._project.compiler.ready:
                 self._drop_project()
-            self._cleanup_pending_roots()
         except Exception as error:
-            attempt.state = "failed"
-            attempt.result = {
+            failure = {
                 "ok": False,
                 "passed": False,
                 "error_code": "FAST_TEST_FAILED",
@@ -941,7 +960,15 @@ class FastTestManager:
                 ),
             }
             self._drop_project()
-            self._cleanup_pending_roots()
+        finally:
+            if failure:
+                attempt.state = "failed"
+                attempt.result = failure
+            if failure and not attempt.cancel_requested:
+                evidence.attach(failure, attempt.compile_details,
+                                runner_log=attempt.output_logs[-1] if attempt.output_logs else None)
+            if failure or attempt.cancel_requested:
+                self._cleanup_pending_roots()
 
     def _ensure_project(self, attempt: TestAttempt) -> _FastTestProject:
         if attempt.scope == "main":
@@ -962,6 +989,7 @@ class FastTestManager:
             and project.project_root == attempt.project_path
             and project.build_system == provider.kind
             and project.compiler.ready
+            and not temporary_fallback(getattr(project, "compile_details", {}))
             and self._test_task_matches(project, attempt)
             and self._test_selection_in_module(project, attempt.tests)
             and self._cache.snapshot_is_current(
@@ -970,6 +998,10 @@ class FastTestManager:
             )
         ):
             attempt.preparation["model"] = "memory"
+            observation.record(probe_cache_reused=True, cache_reason="memory")
+            observation.workspace_claimed(True, "live_session")
+            observation.environment(**project.compile_environment)
+            observation.build_selected(project.build_jdk, preferences)
             return project
         # Refresh Probe while the old compiler is still available. Only the
         # resulting compiler configuration decides whether it must be closed.
@@ -982,6 +1014,8 @@ class FastTestManager:
             world, build_jdk, snapshot = cached
             if self._test_task_matches(world, attempt) and self._test_selection_in_module(world, attempt.tests):
                 attempt.preparation["model"] = "disk"
+                observation.record(probe_cache_reused=True, cache_reason="disk")
+                observation.build_selected(build_jdk, preferences)
                 project = self._start_build_world(
                     attempt=attempt, world=world, build_jdk=build_jdk, saved_snapshot=snapshot
                 )
@@ -1112,16 +1146,14 @@ class FastTestManager:
         if source_settings is None:
             default_settings = Path.home() / ".m2/settings.xml"
             source_settings = default_settings if default_settings.is_file() else None
+        previous_inputs, choice = self._cache.probe_inputs(root, "maven")
         configuration = ProbeConfiguration.capture(root, "maven", (
             workspace.root_pom, source_settings or Path.home() / ".m2/settings.xml",
             *((maven.home / "conf/settings.xml",) if maven.home is not None else ()),
-            *self._cache.configuration_inputs(root, "maven"),
+            *previous_inputs,
         ))
         local_repository = maven_local_repository(preferences, maven, source_settings)
-        offline = any(
-            token in {"-o", "--offline"}
-            for token in shlex.split(os.environ.get("MAVEN_ARGS", ""))
-        )
+        offline = maven_offline()
         probe = ProductMavenProbe.load()
         prepared_probe = probe.prepare(
             attempt_directory=bootstrap,
@@ -1151,7 +1183,8 @@ class FastTestManager:
         attempt.preparation["probe_ms"] = round((time.monotonic() - probe_started) * 1000, 1)
         native = snapshot["project"]
         directory = Path(native["baseDirectory"])
-        attach_maven_native(snapshot.get("moduleWorlds", ()), target=directory, build_root=workspace.build_root,
+        model = maven_backend(snapshot.get("moduleWorlds", ()), snapshot, build_jdk.home, prepared_probe.version, choice,
+            target=directory, build_root=workspace.build_root,
             maven_argv=maven.argv_prefix, settings=source_settings, local_repository=local_repository,
             offline=offline, profiles=preferences.active_profiles, tests=True, test_plugins=snapshot.get("selectedTestPlugins"))
         module = MavenModule(
@@ -1161,22 +1194,23 @@ class FastTestManager:
             name=native.get("name"), packaging=native["packaging"],
             output_directory=Path(snapshot["outputDirectory"]),
         )
-        project = self._create_project_from_snapshot(
-            attempt=attempt,
-            session_root=session_root,
-            workspace=workspace,
-            module=module,
-            build_jdk=build_jdk,
-            preferences=preferences,
-            effective_pom=effective_pom,
-            source_settings=source_settings,
-            snapshot=snapshot,
-            maven_home=maven.home,
-            probe_configuration=configuration,
-        )
-        with self._lock:
-            self._pending_roots.discard(session_root)
-        return project
+        def execute(operation):
+            result = self._supervisor.run(operation, owner=attempt.owner)
+            attempt.require_not_cancelled()
+            return result
+
+        model = prepare_maven_upstreams(model, build_jdk.home, snapshot, prepared_probe.version, execute)
+
+        def start(facts):
+            return self._create_project_from_snapshot(
+                attempt=attempt, session_root=session_root, workspace=workspace,
+                module=module, build_jdk=build_jdk, preferences=preferences,
+                effective_pom=effective_pom, source_settings=source_settings,
+                snapshot=dict(consumer_snapshot(facts, snapshot), moduleWorlds=maven_modules(facts)), maven_home=maven.home,
+                probe_configuration=configuration, backend_model=facts,
+            )
+
+        return verify_backend(model, start, attempt.require_not_cancelled)
 
     def _bootstrap_gradle(self, attempt: TestAttempt) -> _FastTestProject:
         attempt.require_not_cancelled()
@@ -1202,7 +1236,7 @@ class FastTestManager:
             )
         environment = JavaToolchainResolver.maven_environment(build_jdk)
         gradle_args = gradle_arguments(project)
-        previous_inputs, choice = self._cache.gradle_probe_inputs(attempt.project_path)
+        previous_inputs, choice = self._cache.probe_inputs(attempt.project_path, "gradle")
         configuration = ProbeConfiguration.capture(attempt.project_path, "gradle", (
             *gradle_configuration_inputs(attempt.project_path), *previous_inputs,
         ))
@@ -1238,7 +1272,9 @@ class FastTestManager:
             return self._start_build_world(attempt=attempt, world=world, build_jdk=build_jdk)
 
         model = remember_choice(model, build_jdk.home, choice)
-        result = verify_gradle_backend(model, start, attempt.require_not_cancelled)
+        from .gradle_upstreams import prepare_upstreams
+        model = prepare_upstreams(model, build_jdk.home, execute)
+        result = verify_backend(model, start, attempt.require_not_cancelled)
         shutil.rmtree(session_root, ignore_errors=True)
         with self._lock:
             self._pending_roots.discard(session_root)
@@ -1262,43 +1298,18 @@ class FastTestManager:
         deadline: float | None = None,
     ) -> dict[str, Any]:
         attempt.require_not_cancelled()
-        command = [
-            *maven.argv_prefix,
-            "--batch-mode",
-            "--fail-fast",
-            "-Dstyle.color=never",
-            "-f",
-            str(workspace.root_pom),
-            *prepared_probe.settings_arguments,
-            f"-Dmaven.repo.local={local_repository}",
-            *REQUESTED_TEST_PROPERTIES,
-        ]
-        if preferences.active_profiles:
-            command.extend(["-P", ",".join(preferences.active_profiles)])
-        if offline:
-            command.append("--offline")
-        command.extend(
-            [
-                prepared_probe.goal.replace("export-build-world", "export-reactor-world"),
-                prepared_probe.artifact_cache_argument,
-                f"-Djolink.probe.targetDirectory={attempt.project_path}",
-                (
-                    "-Djolink.probe.outputDirectory="
-                    f"{prepared_probe.output_directory}"
-                ),
-            ]
+        command = prepared_probe.reactor_command(
+            maven.argv_prefix, workspace.root_pom, repository=local_repository,
+            profiles=preferences.active_profiles, offline=offline, scope="test",
+            target=attempt.project_path, tests=module_selectors(attempt.tests), source_files=attempt.source_files,
+            test_plugins=selected_plugins,
         )
-        command.append("-Djolink.probe.testClasses=" + ",".join(module_selectors(attempt.tests)))
-        if selected_plugins is not None:
-            command.append("-Djolink.probe.testPlugins=" + ",".join(selected_plugins))
         if deadline is None:
             deadline = time.monotonic() + getattr(attempt, "bootstrap_timeout_seconds", _DEFAULT_BOOTSTRAP_TIMEOUT_SECONDS)
-        if attempt.source_files:
-            command.append("-Djolink.probe.sourceFiles=" + ",".join(attempt.source_files))
         try:
             operation = run_reactor_probe(
                 prepared_probe, BuildOperationSpec(
-                    argv=tuple(command),
+                    argv=command,
                     cwd=workspace.build_root,
                     environment=JavaToolchainResolver.maven_environment(build_jdk),
                     timeout_seconds=max(0.1, deadline-time.monotonic()),
@@ -1375,6 +1386,7 @@ class FastTestManager:
         snapshot: dict[str, Any],
         maven_home: Path | None = None,
         probe_configuration: ProbeConfiguration | None = None,
+        backend_model: dict | None = None,
     ) -> _FastTestProject:
         attempt.require_not_cancelled()
         main_roots = self._paths(snapshot, "compileSourceRoots", module.directory)
@@ -1483,13 +1495,12 @@ class FastTestManager:
         main_scope = probe_compiler_scope(effective_project, snapshot)
         compiler_model, main_jdk, _ = compiler_environment(self._maven, main_scope, snapshot, build_jdk)
         if not compiler_model["native_legacy"] and (
-            compiler_model["source_level"]
-            != compiler_model["target_level"]
+            compiler_model["source_level"] not in SUPPORTED_JAVA_LEVELS
             or compiler_model["target_level"] not in SUPPORTED_JAVA_LEVELS
         ):
             raise FastTestManagerError(
                 "FAST_TEST_JAVA_LEVEL_UNSUPPORTED",
-                "Fast Test supports equal Java 8 through 26 source/target levels.",
+                "Fast Test supports Java 8 through 26 source/target levels.",
                 context={
                     "source_level": compiler_model["source_level"],
                     "target_level": compiler_model["target_level"],
@@ -1498,10 +1509,11 @@ class FastTestManager:
         test_scope = probe_compiler_scope(effective_project, snapshot, test=True)
         test_model, test_jdk, _ = compiler_environment(self._maven, test_scope, snapshot, build_jdk, test=True)
         if not test_model["native_legacy"] and (
-            test_model["source_level"] != test_model["target_level"] or test_model["target_level"] not in SUPPORTED_JAVA_LEVELS
+            test_model["source_level"] not in SUPPORTED_JAVA_LEVELS
+            or test_model["target_level"] not in SUPPORTED_JAVA_LEVELS
         ):
             raise FastTestManagerError("FAST_TEST_JAVA_LEVEL_UNSUPPORTED",
-                "The bundled JDT supports equal Java 8 through 26 test source/target levels.",
+                "The bundled JDT supports Java 8 through 26 test source/target levels.",
                 context={"scope": "test", **test_model})
         for label, processing in (
             ("main", main_processing),
@@ -1576,7 +1588,8 @@ class FastTestManager:
         local_outputs = tuple(
             m[key] for m in snapshot.get("moduleWorlds", ())
             for key in ("output_directory", "test_output_directory"))
-        main_processor_paths = processor_path(main_processing, local_outputs=local_outputs)
+        main_processor_paths = processor_path(main_processing, local_outputs=local_outputs,
+                                              compiler_major=main_jdk.major_version)
         attempt.require_not_cancelled()
         processor_entries, lombok = jdt_processor_paths(main_processing, main_processor_paths, local_outputs=local_outputs)
         method_parameters = compiler_parameters(main_scope)
@@ -1584,9 +1597,26 @@ class FastTestManager:
         target = next((m for m in snapshot.get("moduleWorlds", ()) if Path(m["module_root"]) == module.directory), {})
         if target.get("target_java_home"):
             target_java_home = Path(target["target_java_home"])
+            release_level = target.get("release_level")
+        elif compiler_model["native_legacy"]:
+            target_java_home, release_level = main_jdk.home, None
         else:
-            target_java_home = main_jdk.home if compiler_model["native_legacy"] else self._select_target_java(
-                preferences, main_jdk, target_level=target_level)
+            try:
+                target_java_home, release_level = resolve_compile_platform(
+                    main_jdk.home,
+                    compiler_major=main_jdk.major_version,
+                    target_level=target_level,
+                    release_level=compiler_model["release_level"],
+                    preferred=tuple(
+                        path for paths in preferences.jdk_homes_by_name.values() for path in paths
+                    ),
+                )
+            except JdtCompileError as error:
+                raise FastTestManagerError(
+                    "FAST_TEST_TARGET_JDK_UNAVAILABLE",
+                    str(error),
+                    context={"target_level": target_level},
+                ) from error
         # A newer toolchain may produce classes the Maven JVM cannot load.
         # Explicit Runner and Surefire choices still win in run_test_executions.
         runner = build_jdk
@@ -1635,6 +1665,8 @@ class FastTestManager:
             target_java_home=target_java_home,
             source_encoding=self._maven._source_encoding(main_scope),
             source_level=compiler_model["source_level"],
+            target_level=target.get("target_level", target_level),
+            release_level=release_level,
             generated_source_directory=Path(snapshot["generatedSourceOutputDirectory"])
                 if snapshot.get("generatedSourceOutputDirectory") else None,
             processor_source_roots=tuple(Path(p) for p in snapshot["compileSourceRoots"]),
@@ -1644,7 +1676,8 @@ class FastTestManager:
             method_parameters=method_parameters,
             processor_entries=processor_entries,
             **processor_settings(main_processing),
-            java_agents=tuple(f"{path}=ECJ" for path in lombok),
+            lombok_entries=lombok,
+            java_agents=(),
             extra_worker_jvm_arguments=(),
             test_java_executable=runner.java_executable,
             test_framework=None,
@@ -1661,6 +1694,7 @@ class FastTestManager:
             worker_max_heap_mb=worker_max_heap_mb,
             runner_support_provenance=runner_support_provenance,
             modules=tuple(snapshot.get("moduleWorlds", ())),
+            backend_selection=backend_selection(backend_model, target),
             skipped_compiler_checks=skipped_compiler_checks(
                 snapshot.get("moduleWorlds", ()), include_tests=True
             ),
@@ -1670,8 +1704,6 @@ class FastTestManager:
             own_outputs = {str(main_output), str(test_output)}
             world = replace(world,
                 main_source_roots=tuple(Path(p) for m in world.modules for p in m["source_roots"]),
-                java_agents=tuple(dict.fromkeys(f"{p}=ECJ" for m in world.modules
-                    for p in (*m["lombok_entries"], *m.get("test_compiler", {}).get("lombok_entries", ())))),
                 test_runtime_classpath=tuple(Path(p) for p in snapshot["testClasspathElements"] if p not in own_outputs) + runner_support,
                 resource_roots=tuple(resource_roots),
             )
@@ -1704,6 +1736,8 @@ class FastTestManager:
             saved_snapshot = None
         configuration_snapshot = saved_snapshot if saved_snapshot is not None else self._cache.model_snapshot(world)
         configuration_snapshot["selected_build_home"] = str(build_jdk.home)
+        observation.environment(**world.compile_environment)
+        attempt.compile_details.update(compile_details(world.compilation_configuration, world.backend_selection))
         from .runtime_preparation import prepared_runtime
 
         candidate = worker_java = None
@@ -1714,6 +1748,7 @@ class FastTestManager:
                 (build_jdk.home, world.target_java_home),
                 check_request=attempt.require_not_cancelled,
             )
+            observation.worker_selected(worker_java)
         from .jdt_compilation import reuse_compile_session
 
         previous = self._project
@@ -1722,10 +1757,12 @@ class FastTestManager:
             candidate=candidate, worker_java=worker_java, resource_modules=world.modules,
             build_java_home=build_jdk.home,
         ):
+            observation.workspace_claimed(True, "live_session")
             self._cache.save(world, build_jdk, configuration_snapshot=configuration_snapshot)
             project = self._project_from_world(world=world, build_jdk=build_jdk,
                 compiler=previous.compiler, workspace=previous.workspace_lease,
-                configuration_snapshot=configuration_snapshot, compile_backend=attempt.compile_backend)
+                configuration_snapshot=configuration_snapshot, compile_backend=attempt.compile_backend,
+                worker_java=worker_java)
             project.test_attempts = previous.test_attempts
             return project
         self._drop_project()
@@ -1748,6 +1785,7 @@ class FastTestManager:
                     build_jdk=build_jdk,
                     workspace=workspace,
                     configuration_snapshot=configuration_snapshot,
+                    worker_java=worker_java,
                     save_model=saved_snapshot is None,
                 ),
                 reuse_workspace=workspace.reusable,
@@ -1790,6 +1828,10 @@ class FastTestManager:
                 self._initializing_compiler = None
                 published = True
             return project
+        except JdtCompileError as error:
+            if "lombok" in attempt.compile_details:
+                error.context["lombok"] = attempt.compile_details["lombok"]
+            raise
         finally:
             with self._lock:
                 if self._initializing_compiler is compiler:
@@ -1808,6 +1850,7 @@ class FastTestManager:
         workspace: Any,
         configuration_snapshot: dict[str, Any],
         save_model: bool = True,
+        worker_java=None,
     ) -> _FastTestProject:
         attempt.require_not_cancelled()
         post = MavenTestPost.create(world, compiler, configuration_snapshot)
@@ -1819,21 +1862,22 @@ class FastTestManager:
                 "JDT compilation failed on reopen." if workspace.reusable else "The initial JDT main/test FULL build failed.",
                 context={
                     "error_count": full.error_count,
+                    **({"lombok": world.compilation_configuration["lombok"]} if world.compilation_configuration.get("lombok") else {}),
                     "diagnostics": list(full.diagnostics),
                     "diagnostics_truncated": full.diagnostics_truncated,
                 },
             )
         accept_compile_session(compiler, workspace)
-        if save_model:
+        if save_model and not temporary_fallback(world.backend_selection):
             self._cache.save(world, build_jdk, configuration_snapshot=configuration_snapshot)
         attempt.require_not_cancelled()
         return self._project_from_world(world=world, build_jdk=build_jdk, compiler=compiler,
             workspace=workspace, configuration_snapshot=configuration_snapshot, compile_backend=attempt.compile_backend,
-            test_post=post)
+            test_post=post, worker_java=worker_java)
 
     @staticmethod
     def _project_from_world(*, world, build_jdk, compiler, workspace, configuration_snapshot, compile_backend,
-                            test_post=None):
+                            test_post=None, worker_java=None):
         post = test_post or MavenTestPost.create(world, compiler, configuration_snapshot)
         classpath = (
             *(compiler.runtime_classpath(world.resource_roots) if compile_backend in {"gradle_native", "maven_native"}
@@ -1860,6 +1904,8 @@ class FastTestManager:
             framework_options=world.framework_options,
             compiler=compiler,
             test_post=post,
+            compile_details=compile_details(world.compilation_configuration, world.backend_selection),
+            compile_environment={**world.compile_environment, **observation.worker_environment(worker_java)},
             runtime_classpath=post.classpath(classpath) if post else classpath,
             upstream_source_roots=world.upstream_source_roots,
             runner_support_provenance=dict(
@@ -1903,6 +1949,7 @@ class FastTestManager:
             for_build=True, operation_prefix="fast_test", minimum_version=8,
         )
         if selected is not None:
+            observation.build_selected(selected)
             return selected
         reference = preferences.maven_runner_jdk_name or preferences.project_jdk_name
         option = "build_java_home" if attempt.build_java_home else ("java_home" if attempt.java_home else None)
@@ -1918,7 +1965,7 @@ class FastTestManager:
         try:
             return apply_build_preferences(
                 self._idea.import_for_build(project, build_system),
-                build_java_home=attempt.build_java_home or attempt.java_home, maven_home=attempt.maven_home,
+                build_java_home=attempt.build_java_home, fallback_java_home=attempt.java_home, maven_home=attempt.maven_home,
                 maven_settings=attempt.maven_settings,
             )
         except MissingBuildJdk as error:
@@ -2282,6 +2329,8 @@ class FastTestManager:
         if suggested:
             return suggested
         code = str(getattr(error, "error_code", ""))
+        if hint := getattr(error, "context", {}).get("suggested_next_step"):
+            return hint
         if getattr(error, "context", {}).get("source_rewrite"):
             return "Disable in-place patching in the selected build configuration before retrying."
         if isinstance(error, ProbeConfigurationChanged):

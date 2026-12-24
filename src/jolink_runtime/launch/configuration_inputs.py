@@ -12,9 +12,15 @@ from .maven_reactor import maven_build_root
 from .source_selection import selected_files
 
 
+def environment_input_stamps(names) -> dict[str, str]:
+    """Compare build inputs without persisting the contents of environment variables."""
+    return {name: hashlib.sha256(os.environ[name].encode()).hexdigest()
+            if name in os.environ else "unset" for name in names}
+
+
 def maven_environment_references(paths):
     """Capture Maven env expressions from small configuration inputs, not all OS env."""
-    names = set()
+    names = {"MAVEN_ARGS", "MAVEN_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"}
     for path in paths:
         path = Path(path)
         if path.is_file():
@@ -166,7 +172,7 @@ def preparation_stamps(paths, roots=(), resource_sets=(), named_outputs=(), base
     result.update({"root:" + str(path): Path(path).is_dir() for path in roots})
     for resource in resource_sets:
         root = Path(resource["directory"])
-        for path in selected_files(root, resource):
+        for path in selected_files(root, resource, tuple(map(Path, resource.get("excluded_outputs", ())))):
             stat = path.stat()
             # A generated resource may also be an explicitly observed output.
             # Preserve that content-aware comparison over the broad resource tree.

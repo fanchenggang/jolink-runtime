@@ -1,4 +1,4 @@
-"""Keep install examples and the shared Skill consistent with executable contracts."""
+"""Check the common install flow and each independent client guide."""
 
 import json
 import re
@@ -13,8 +13,10 @@ from jolink_runtime.server.tool_schema import get_mcp_tools
 
 ROOT = Path(__file__).resolve().parents[2]
 INSTALL = (ROOT / "INSTALL.md", ROOT / "INSTALL.zh-CN.md")
-SKILL = ROOT / "skills/jolink-java/SKILL.md"
-RULE = ROOT / "rules/jolink-java-verification.md"
+CLIENT_DIR = ROOT / "docs/install"
+CLIENTS = sorted(CLIENT_DIR.glob("*.md"))
+HOOK = ROOT / "src/jolink_runtime/discovery_hook.py"
+HOOK_NAME = "jolink-discovery.py"
 
 
 def blocks(path, language):
@@ -25,7 +27,20 @@ def blocks(path, language):
     )
 
 
+def client_guide(path, slug):
+    suffix = ".zh-CN.md" if path.name.endswith(".zh-CN.md") else ".md"
+    return CLIENT_DIR / (slug + suffix)
+
+
+def client_pages(path):
+    return [ROOT / link for link in re.findall(
+        r"\]\((docs/install/[^)]+\.md)\)", path.read_text(encoding="utf-8")
+    )]
+
+
 def snippet(path, marker):
+    if marker == "merge-codex":
+        path = client_guide(path, "codex")
     return next(
         value
         for value in blocks(path, "python")
@@ -43,63 +58,56 @@ def expected_environment(path):
 
 
 def test_install_translations_use_identical_commands():
-    for language in ("sh", "powershell", "text", "console", "python"):
-        normalize = lambda values: [
-            re.sub(r"\bcn\b", "official", value) for value in values
-        ]
-        assert normalize(blocks(INSTALL[0], language)) == normalize(
-            blocks(INSTALL[1], language)
-        )
-    for path in INSTALL:
-        versions = re.findall(
-            r"jolink-runtime(?:==|@)([\w.]+)", path.read_text(encoding="utf-8")
-        )
-        assert versions and set(versions) == {"latest"}
+    english, chinese = INSTALL
+    en, cn = client_pages(english), client_pages(chinese)
+    assert en and set(en + cn) == set(CLIENTS)
+    assert len(en + cn) == len(CLIENTS)
+    assert [client_guide(chinese, file.stem) for file in en] == cn
+    for a, b in [(english, chinese), *zip(en, cn, strict=True)]:
+        for language in ("sh", "powershell", "text", "console", "python"):
+            actual = [re.sub(r"\bcn\b", "official", code) for code in blocks(b, language)]
+            assert blocks(a, language) == actual, (a, b, language)
 
 
 @pytest.mark.parametrize("path", INSTALL, ids=lambda p: p.name)
 def test_native_registration_commands_include_environment_and_user_scope(path):
-    commands = [
-        line
-        for block in blocks(path, "console")
-        for line in block.splitlines()
-        if " mcp add " in line
-    ]
+    from jolink_runtime.discovery_hook import CLIENTS as hook_clients
+
+    commands = []
+    hooks = set()
+    assert next(v for v in blocks(path, "text") if v.startswith("uvx ")).strip() == "uvx jolink-runtime@latest"
+    for file in client_pages(path):
+        text = file.read_text(encoding="utf-8")
+        assert "../../" + path.name in text
+        assert "## MCP" in text and "## Hook" in text
+        assert "jolink-runtime" in text and "https://" in text
+        assert "merge-mcp\n" not in text and "find-config\n" not in text
+        sibling_links = re.findall(r"\]\(([\w.-]+\.md)\)", text)
+        assert len(sibling_links) == 1
+        assert sibling_links[0].removesuffix(".md").removesuffix(".zh-CN") == file.stem.removesuffix(".zh-CN")
+        hook = text.split("## Hook", 1)[1].split("\n## ", 1)[0]
+        registrations = re.findall(r"^uvx --from jolink-runtime@latest jolink-discovery install (\S+)$", hook, re.M)
+        if registrations:
+            assert len(registrations) == 1
+            hooks.update(registrations)
+        else:
+            assert "Skip" in hook or "跳过" in hook
+        for block in blocks(file, "console"):
+            commands.extend(line for line in block.splitlines() if " mcp add " in line)
+    assert hooks == set(hook_clients)
     assert commands
     for command in commands:
         args = shlex.split(command)
-        assert args[args.index("--") + 1 :] == ["uvx", "jolink-runtime@latest"]
-        env = dict(
-            args[i + 1].split("=", 1)
-            for i, value in enumerate(args)
-            if value == "--env"
-        )
-        assert env == expected_environment(path)
-        if args[0] == "claude":
+        assert args[-2:] == ["uvx", "jolink-runtime@latest"]
+        env = [a.removeprefix("--env=") for a in args if a.startswith("--env=")]
+        env.extend(args[i + 1] for i, a in enumerate(args) if a == "--env")
+        assert dict(pair.split("=", 1) for pair in env) == expected_environment(path)
+        if args[0] in ("claude", "codebuddy", "gemini"):
             assert args[args.index("--scope") + 1] == "user"
-    assert (
-        next(v for v in blocks(path, "text") if v.startswith("uvx ")).strip()
-        == "uvx jolink-runtime@latest"
-    )
-
-
-def test_skill_examples_validate_against_current_mcp_schemas():
-    schemas = {tool.name: tool.inputSchema for tool in get_mcp_tools()}
-    examples = re.findall(
-        r"Example .*?tool `([^`]+)`.*?```json\n(.*?)```",
-        SKILL.read_text(encoding="utf-8"),
-        re.DOTALL,
-    )
-    assert examples
-    for name, arguments in examples:
-        Draft202012Validator(schemas[name]).validate(json.loads(arguments))
-    # java_* can name a tool or a documented parameter (for example java_home).
-    # Both must belong to the current public schemas, not retired names.
-    names = set(re.findall(r"`(java_\w+)(?:`|\()", SKILL.read_text(encoding="utf-8")))
-    public_names = set(schemas) | {
-        name for schema in schemas.values() for name in schema["properties"]
-    }
-    assert names and names <= public_names
+        if args[0] == "gemini":
+            assert args[-3] == "jolink-runtime" and args[args.index("--timeout") + 1] == "60000"
+        else:
+            assert args[-3] == "--"
 
 
 def test_translated_readme_examples_validate_against_current_mcp_schemas():
@@ -116,8 +124,7 @@ def test_translated_readme_examples_validate_against_current_mcp_schemas():
         ROOT / "README.md",
         ROOT / "README.zh-CN.md",
         *INSTALL,
-        SKILL,
-        RULE,
+        *CLIENTS,
         ROOT / "THIRD_PARTY_NOTICES.md",
         ROOT / "licenses/README.md",
     ],
@@ -142,16 +149,10 @@ def test_language_entrypoints_link_to_matching_installation_guide():
         prompts = [block for block in blocks(path, "text") if url in block]
         assert len(prompts) == 1
         assert url in prompts[0].splitlines()
-        assert "MCP" in prompts[0] and "Skill" in prompts[0]
+        assert "MCP" in prompts[0] and "Skill" not in readme
         assert "Java" in prompts[0]
-        assert ("global" if not suffix else "全局") in prompts[0]
+        assert "hook" in prompts[0].lower()
         assert not re.search(r"\]\(INSTALL(?:\.zh-CN)?\.md\)", readme)
-    # Both installation guides point to the same deployable English Skill.
-    for path in INSTALL:
-        assert "](skills/jolink-java/SKILL.md)" in path.read_text(encoding="utf-8")
-        assert "](rules/jolink-java-verification.md)" in path.read_text(
-            encoding="utf-8"
-        )
 
 
 @pytest.mark.parametrize(
@@ -173,59 +174,25 @@ def test_installation_handoff_is_part_of_the_copied_prompts(
     verification = [prompt for prompt in prompts if no_reinstall in prompt]
     assert len(verification) == 1
     assert stop in verification[0]
-    assert "joLink" in verification[0] and "Skill" in verification[0]
-    assert ("global" if not suffix else "全局") in verification[0]
+    assert "joLink" in verification[0] and "MCP" in verification[0]
+    assert "hook" in verification[0].lower()
 
     guide = (ROOT / f"INSTALL{suffix}.md").read_text(encoding="utf-8")
-    handoff, client_verification = guide.split("## 6.", 1)[1].split("## 7.", 1)
+    handoff, client_verification = guide.split("## 5.", 1)[1].split("## 6.", 1)
     assert stop in handoff
     # A status call is a client-loaded verification step, not an installer obligation.
     assert "java_status(" not in handoff
     assert "java_status(" in client_verification
 
 
-def test_rule_markers_and_tool_references_are_deployable():
-    rule = RULE.read_text(encoding="utf-8")
-    begin = "<!-- jolink-java-verification:begin -->"
-    end = "<!-- jolink-java-verification:end -->"
-    # These markers delimit only joLink's content in a shared user rules file.
-    assert rule.startswith(begin + "\n") and rule.rstrip().endswith(end)
-    assert rule.count(begin) == rule.count(end) == 1
-    assert len(rule) < 6000  # Must fit even in an empty Windsurf global rules file.
-    names = set(re.findall(r"`(java_\w+)`", rule))
-    # Tool names are optional when the rule delegates tool choice to the Skill.
-    assert names <= {tool.name for tool in get_mcp_tools()}
-    assert re.search(r"\bjolink-java\b", rule)
+def test_install_guides_do_not_require_a_skill_or_edit_user_instructions():
+    for path in (*INSTALL, *CLIENTS):
+        guide = path.read_text(encoding="utf-8")
+        assert "skill" not in guide.lower()
+        assert "jolink-java-verification" not in guide
+        for target in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "global_rules.md"):
+            assert target not in guide
     for path in INSTALL:
         guide = path.read_text(encoding="utf-8")
-        assert begin in guide and end in guide
-        assert "raw.githubusercontent.com/L1ch404/jolink-runtime" in guide
-        assert RULE.relative_to(ROOT).as_posix() in guide
-
-
-def rule_section(path):
-    return path.read_text(encoding="utf-8").split("## 5.", 1)[1].split("## 6.", 1)[0]
-
-
-def test_global_rule_translations_use_same_destinations_and_commands():
-    english, chinese = (rule_section(path) for path in INSTALL)
-    paths = lambda text: set(re.findall(r"`(~[^`]+)`", text))
-    assert paths(english) and paths(english) == paths(chinese)
-    assert snippet(INSTALL[0], "install-text") == snippet(INSTALL[1], "install-text")
-
-
-@pytest.mark.parametrize("path", INSTALL, ids=lambda p: p.name)
-def test_each_mcp_client_has_a_global_rule_route_or_explicit_handoff(path):
-    guide = path.read_text(encoding="utf-8")
-    mcp_table = guide.split("## 1.", 1)[1].split("## 2.", 1)[0]
-    rule_table = rule_section(path)
-
-    def brands(text):
-        return {
-            line.split("|")[1].strip().split()[0]
-            for line in text.splitlines()
-            if line.startswith("| ") and "https://" in line
-        }
-
-    # A newly documented MCP client must not silently miss rule installation.
-    assert brands(mcp_table) and brands(mcp_table) <= brands(rule_table)
+        assert HOOK.relative_to(ROOT).as_posix() in guide
+        assert "jolink-discovery install codex" not in guide

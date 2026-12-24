@@ -73,6 +73,8 @@ async def run_stdio() -> None:
     from ..launch.runtime_preparation import RuntimePreparation
     from ..server.mcp_server import create_mcp_server
 
+    from ..discovery_hook import sync_installed_hooks
+    sync_installed_hooks()
     server = create_mcp_server(preparation=RuntimePreparation())
     async with mcp.server.stdio.stdio_server() as (
         read_stream,

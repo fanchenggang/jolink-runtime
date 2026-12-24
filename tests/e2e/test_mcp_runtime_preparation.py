@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -17,6 +17,7 @@ import anyio
 import pytest
 from java_support import (
     REPOSITORY_ROOT,
+    call_workflow,
     require_real_mcp_java_e2e,
     reserve_local_port,
     temporary_stderr,
@@ -25,38 +26,60 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from jolink_runtime.launch.jdt_compile_session import JdtCandidate
+from jolink_runtime.launch import lombok_agent
 
 
 @contextmanager
-def paused_mirror(candidate, blocked_index, runtime_archive=None):
+def paused_mirror(candidate, blocked_index, runtime_archive=None, *, interrupt=False, fault=None):
     release = threading.Event()
     requests = Counter()
     artifacts = [a["filename"] for a in candidate.lock["artifacts"]]
     if runtime_archive is not None:
         artifacts.append(runtime_archive.name)
+    lombok_agent.ensure_agent()
+    lombok = lombok_agent.ARTIFACT.rsplit("/", 1)[-1]
+    artifacts.append(lombok)
     blocked = artifacts[blocked_index]
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             name = self.path.rsplit("/", 1)[-1]
+            if fault == "jre" and name.startswith("OpenJDK"):
+                self.send_error(403)
+                return
+            if fault == "jdt" and name == blocked and not release.is_set():
+                self.send_response(200)
+                self.send_header("Content-Length", "3")
+                self.end_headers()
+                self.wfile.write(b"bad")
+                return
             if name not in artifacts:
                 self.send_error(404)
                 return
             requests[name] += 1
-            path = (
-                runtime_archive
-                if runtime_archive is not None and name == runtime_archive.name
-                else candidate.root / "plugins" / name
-            )
-            self.send_response(200)
-            self.send_header("Content-Length", str(path.stat().st_size))
+            if name == lombok:
+                path = lombok_agent.agent_path()
+            elif runtime_archive is not None and name == runtime_archive.name:
+                path = runtime_archive
+            else:
+                path = candidate.root / "plugins" / name
+            size = path.stat().st_size
+            offset = 0
+            if self.headers.get("Range") == "bytes=65536-":
+                offset = 65536
+                requests["range:" + name] += 1
+            self.send_response(206 if offset else 200)
+            if offset:
+                self.send_header("Content-Range", f"bytes {offset}-{size - 1}/{size}")
+            self.send_header("Content-Length", str(size - offset))
             self.end_headers()
             try:
                 with path.open("rb") as stream:
-                    if name == blocked:
+                    stream.seek(offset)
+                    if name == blocked and not offset:
                         self.wfile.write(stream.read(65536))
                         self.wfile.flush()
-                        if not release.wait(45):
+                        if not release.wait(45) or (interrupt and requests[name] == 1):
                             return
                     shutil.copyfileobj(stream, self.wfile, 65536)
             except (BrokenPipeError, ConnectionResetError):
@@ -78,7 +101,7 @@ def paused_mirror(candidate, blocked_index, runtime_archive=None):
 
 
 @asynccontextmanager
-async def mcp(tmp_path, env, label):
+async def mcp(tmp_path, env, label, *, setup=""):
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     exited = tmp_path / (label + ".exited")
@@ -88,7 +111,8 @@ async def mcp(tmp_path, env, label):
         "from pathlib import Path; import atexit; "
         f"Path.home=staticmethod(lambda:Path({str(home)!r})); "
         f"atexit.register(lambda:Path({str(exited)!r}).write_text('done')); "
-        "from jolink_runtime.transport.stdio import serve; serve()"
+        f"{setup}"
+        "from jolink_runtime.transport.stdio import main; main()"
     )
     parameters = StdioServerParameters(
         command=sys.executable, args=["-c", script], cwd=REPOSITORY_ROOT, env=env
@@ -193,9 +217,136 @@ public static void main(String[] args) throws Exception {
 
 
 @pytest.mark.mcp_java_e2e
+@pytest.mark.parametrize("asset", ["jdt", "jre"])
+def test_failed_download_diagnostic_reaches_mcp_without_polling_writes(tmp_path, asset):
+    require_real_mcp_java_e2e()
+    candidate = JdtCandidate.load_product()
+    project = make_test_project(tmp_path)
+    # Only isolate source selection. Never contact a public mirror to force an outage.
+    isolate = ("from jolink_runtime.launch import runtime_download as d; "
+               "sources=d._download_sources; d._download_sources=lambda url,path:sources(url,path)[:1]; ")
+    with paused_mirror(candidate, 0, fault=asset) as (mirror, release, _, names):
+        env = environment(tmp_path, candidate, mirror)
+        env["LOCALAPPDATA"] = env["XDG_CACHE_HOME"]
+        if asset == "jre":
+            env["JOLINK_WORKER_JAVA_HOME"] = ""
+            release.set()
+
+        async def scenario():
+            async with mcp(tmp_path, env, "download", setup=isolate) as session:
+                args = dict(project_path=str(project), tests=["example.ReadyTest"], timeout=30)
+                result = await call_workflow(session, "java_fast_test", args, tmp_path / "calls.jsonl")
+                assert not result["ok"], result
+                diagnostic = result["diagnostic"]
+                assert diagnostic["stage"] == "runtime_download"
+                assert diagnostic["source"] == "mirror"
+                if asset == "jre":
+                    assert diagnostic["http_status"] == 403 and diagnostic["current_artifact"].startswith("OpenJDK")
+                else:
+                    assert diagnostic["failed_phase"] == "checksum" and diagnostic["current_artifact"] == names[0]
+                index = Path(diagnostic["diagnostic_file"])
+                before = set((tmp_path / "cache").rglob("summary.json"))
+                assert index in before
+                for _ in range(2):
+                    observed = await status(session)
+                    assert observed["fast_test"]["diagnostic"]["diagnostic_file"] == str(index)
+                    assert observed["runtime_preparation"]["diagnostic"] == diagnostic
+                assert set((tmp_path / "cache").rglob("summary.json")) == before
+                if asset == "jdt":
+                    release.set()
+                    assert (await call_workflow(session, "java_fast_test", args))["passed"]
+                    assert "runtime_preparation" not in await status(session) and index.exists()
+        anyio.run(scenario)
+
+
+@pytest.mark.mcp_java_e2e
+def test_dispatch_failure_is_local_to_one_stdio_call(tmp_path):
+    require_real_mcp_java_e2e()
+    # Inject only the discovery failure inside the child. Transport, validation,
+    # dispatch, diagnostics and the following healthy call are all real.
+    inject = ("from jolink_runtime.core import dispatcher as d; "
+              "d.discover_java_processes=lambda **kw:(_ for _ in ()).throw(RuntimeError('token=private-fault')); ")
+    candidate = JdtCandidate.load_product()
+    with paused_mirror(candidate, 0) as (mirror, release, _, _):
+        release.set()
+        env = environment(tmp_path, candidate, mirror)
+        env["LOCALAPPDATA"] = env["XDG_CACHE_HOME"]
+
+        async def scenario():
+            async with mcp(tmp_path, env, "dispatch", setup=inject) as session:
+                failed = await session.call_tool("java_status", {"action": "processes", "filter": "private-input"})
+                result = failed.structuredContent
+                assert failed.isError and result["error_code"] == "MCP_DISPATCH_FAILED", result
+                diagnostic = result["diagnostic"]
+                raw = Path(diagnostic["diagnostic_file"]).read_text(encoding="utf-8")
+                assert "private-" not in (raw + str(result))
+                assert any("dispatcher:dispatch" in site for site in json.loads(raw)["frames"])
+                assert (await status(session))["ok"]
+
+        anyio.run(scenario)
+        assert "private-fault" not in (tmp_path / "dispatch.log").read_text()
+        assert "private-fault" not in (tmp_path / "cache/jolink-runtime/logs/mcp.log").read_text()
+
+
+@pytest.mark.mcp_java_e2e
+def test_optional_lombok_prefetch_does_not_delay_plain_java(tmp_path):
+    require_real_mcp_java_e2e()
+    candidate = JdtCandidate.load_product()
+    port = reserve_local_port()
+    project = make_test_project(tmp_path, port)
+    cached = tmp_path / "home" / lombok_agent.agent_path().relative_to(Path.home())
+
+    with paused_mirror(candidate, -1) as (mirror, release, requests, names):
+        env = environment(tmp_path, candidate, mirror)
+
+        async def scenario():
+            async with mcp(tmp_path, env, "lombok") as session:
+                # No tool request yet. Keep the transfer open until both paths finish.
+                with anyio.fail_after(30):
+                    while not requests[names[-1]]:
+                        await anyio.sleep(.05)
+                assert not cached.exists()
+                assert "runtime_preparation" not in await status(session)
+                result = await call_workflow(session, "java_fast_test", {
+                    "project_path": str(project), "tests": ["example.ReadyTest"],
+                })
+                assert result.get("passed"), result
+                try:
+                    launched = await call_workflow(session, "java_application", {
+                        "action": "launch", "project_path": str(project), "launch_name": "Preparation",
+                        "jdwp_port": reserve_local_port(), "ready_port": port,
+                    })
+                    assert launched.get("startup_state") == "ready", launched
+                    main = project / "src/main/java/example/App.java"
+                    main.write_text(main.read_text().replace('"42"', '"43"'))
+                    updated = await call_workflow(session, "java_application", {
+                        "action": "restart", "hotswap": False, "timeout": 30,
+                    })
+                    assert updated.get("applied"), updated
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request("GET", "/")
+                        assert conn.getresponse().read() == b"43"
+                    finally:
+                        conn.close()
+                finally:
+                    await session.call_tool("java_application", {"action": "stop"})
+                assert not cached.exists()
+                release.set()
+                with anyio.fail_after(10):
+                    while not cached.is_file():
+                        await anyio.sleep(.05)
+                assert cached.read_bytes() == lombok_agent.agent_path().read_bytes()
+                assert requests[names[-1]] == 1
+
+        anyio.run(scenario)
+
+
+@pytest.mark.mcp_java_e2e
 @pytest.mark.parametrize("action", ["test", "launch"])
 @pytest.mark.parametrize("private_runtime", [False, True])
-def test_mcp_prepares_before_request_and_continues_test(tmp_path, action, private_runtime):
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_mcp_prepares_before_request_and_continues_test(tmp_path, action, private_runtime, concurrent):
     require_real_mcp_java_e2e()
     candidate = JdtCandidate.load_product()
     archive = None
@@ -220,7 +371,7 @@ def test_mcp_prepares_before_request_and_continues_test(tmp_path, action, privat
         )
 
     blocked_index = len(candidate.lock["artifacts"]) if private_runtime else 0
-    with paused_mirror(candidate, blocked_index, archive) as (
+    with paused_mirror(candidate, blocked_index, archive, interrupt=not concurrent) as (
         mirror,
         release,
         requests,
@@ -235,15 +386,25 @@ def test_mcp_prepares_before_request_and_continues_test(tmp_path, action, privat
             old.write_bytes(b"keep previous runtime")
 
         async def scenario():
-            async with mcp(tmp_path, env, "request") as session:
+            async with AsyncExitStack() as clients:
+                session = await clients.enter_async_context(mcp(tmp_path, env, "installer"))
                 observed = await wait_progress(session, names[blocked_index])
                 progress = observed["runtime_preparation"]
                 assert progress["state"] == "preparing"
                 assert progress["phase"] == (
                     "download_java_runtime" if private_runtime else "download_jdt"
                 )
-                assert progress["total_files"] == (1 if private_runtime else len(names))
+                assert progress["total_files"] == (1 if private_runtime else len(candidate.lock["artifacts"]))
                 assert progress["downloaded_bytes"] < progress["total_bytes"]
+                if concurrent:
+                    # Another real MCP, same empty cache. Hold the first transfer
+                    # until the new client has submitted work while waiting.
+                    session = await clients.enter_async_context(mcp(tmp_path, env, "request"))
+                    phase = "waiting_for_java_runtime" if private_runtime else "waiting_for_jdt"
+                    with anyio.fail_after(10):
+                        while (await status(session)).get("runtime_preparation", {}).get("phase") != phase:
+                            await anyio.sleep(0.05)
+                    assert requests[names[blocked_index]] == 1
                 with anyio.fail_after(8):
                     started = dict(
                         (
@@ -254,6 +415,8 @@ def test_mcp_prepares_before_request_and_continues_test(tmp_path, action, privat
                         ).structuredContent
                     )
                 assert started["runtime_preparation"]["state"] == "preparing", started
+                if concurrent:
+                    assert started["runtime_preparation"]["phase"] == phase
                 assert started.get("test_run_id") or started.get("attempt_id")
                 release.set()
                 with anyio.fail_after(120):
@@ -280,18 +443,30 @@ def test_mcp_prepares_before_request_and_continues_test(tmp_path, action, privat
                     assert result.get("launch_phase") == "runtime_active", json.dumps(
                         result
                     )
-                    connection = http.client.HTTPConnection(
-                        "127.0.0.1", port, timeout=5
-                    )
-                    try:
-                        connection.request("GET", "/")
-                        response = connection.getresponse()
-                        assert response.status == 200 and response.read() == b"42"
-                    finally:
-                        connection.close()
+                    def http_value():
+                        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        try:
+                            connection.request("GET", "/")
+                            response = connection.getresponse()
+                            assert response.status == 200
+                            return response.read()
+                        finally:
+                            connection.close()
+
+                    assert http_value() == b"42"
+                    main = project / "src/main/java/example/App.java"
+                    main.write_text(main.read_text().replace('"42"', '"43"'))
+                    restarted = await call_workflow(session, "java_application", {
+                        "action": "restart", "hotswap": False, "timeout": 30,
+                    })
+                    assert restarted.get("applied") and http_value() == b"43", restarted
                     await session.call_tool("java_application", {"action": "stop"})
                 assert "runtime_preparation" not in final
-            assert all(requests[name] == 1 for name in names)
+            if concurrent:
+                assert requests == Counter(names)
+            else:
+                assert requests["range:" + names[blocked_index]] == 1
+                assert all(requests[name] == 1 + (i == blocked_index) for i, name in enumerate(names))
             before = requests.copy()
             async with mcp(tmp_path, env, "cached") as session:
                 assert "runtime_preparation" not in await status(session)

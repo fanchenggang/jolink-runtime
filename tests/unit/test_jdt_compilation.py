@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 import pytest
 
@@ -14,19 +15,42 @@ from test_launch_workspace_identity import plan, modules_plan
 from test_build_configuration import model
 
 
+def test_worker_uses_one_agent_for_mixed_modules_without_changing_factory_paths(plan, tmp_path):
+    from jolink_runtime.launch.lombok_agent import agent_path
+    jars = [tmp_path / "renamed.jar", tmp_path / "version-two.jar"]
+    for path, version in zip(jars, ("1.18.12", "1.18.30")):
+        with ZipFile(path, "w") as archive:
+            archive.writestr("META-INF/MANIFEST.MF", f"Lombok-Version: {version}\n")
+    library, app = modules_plan(plan).modules
+    library.update(lombok_entries=[str(jars[0])], processor_entries=[str(jars[0])])
+    app["test_compiler"] = {"lombok_entries": [str(jars[1])], "processor_entries": [str(jars[1])]}
+    world = world_for(replace(plan, modules=(library, app)),
+                      java_agents=("/other.jar=trace",))
+    cfg = shared.test_compilation_configuration(world)
+    assert cfg["lombok"]["project_versions"] == ["1.18.12", "1.18.30"]
+    assert cfg["options"]["java_agents"] == ["/other.jar=trace", f"{agent_path()}=ECJ"]
+    lib, target = cfg["options"]["modules"].values()
+    assert lib["lombok_entries"] == lib["processor_entries"] == [str(jars[0])]
+    assert target["test_compiler"] == app["test_compiler"]
+    assert "lombok" not in shared.launch_compilation_configuration(plan)
+    library["lombok_entries"] = []
+    assert shared.test_compilation_configuration(world)["lombok"]["project_versions"] == ["1.18.30"]
+
+
 def world_for(plan, **overrides):
     return SimpleNamespace(
         **{
             "module_root": plan.module_root, "target_java_home": plan.target_java_home,
             "main_source_roots": plan.source_roots, "main_dependencies": plan.dependency_entries,
             "test_source_roots": (), "test_dependencies": (),
-            "source_level": plan.source_level, "source_encoding": plan.source_encoding,
+            "source_level": plan.source_level, "target_level": plan.target_level,
+            "release_level": plan.release_level, "source_encoding": plan.source_encoding,
             "method_parameters": plan.method_parameters,
             "processor_entries": plan.processor_entries, "processor_names": plan.processor_names,
             "processor_options": plan.processor_options,
             "generated_source_directory": plan.generated_source_directory,
             "processor_source_roots": plan.processor_source_roots,
-            "java_agents": tuple(f"{p}=ECJ" for p in plan.lombok_entries),
+            "java_agents": (), "lombok_entries": plan.lombok_entries,
             "extra_worker_jvm_arguments": (), "worker_min_heap_mb": plan.worker_min_heap_mb,
             "worker_max_heap_mb": plan.worker_max_heap_mb, "modules": plan.modules,
             **overrides,
@@ -36,7 +60,7 @@ def world_for(plan, **overrides):
 
 @pytest.mark.parametrize("field,value", [
     ("source_roots", (Path("new-sources"),)), ("dependency_entries", (Path("new.jar"),)),
-    ("source_encoding", "GBK"), ("source_level", 17),
+    ("source_encoding", "GBK"), ("source_level", 17), ("target_level", 11), ("release_level", 8),
     ("target_java_home", Path("different-platform")), ("method_parameters", True),
     ("processor_entries", (Path("processor.jar"),)), ("processor_names", ("example.Processor",)),
     ("processor_options", {"flag": None}), ("lombok_entries", (Path("lombok.jar"),)),
@@ -84,6 +108,29 @@ def test_split_project_settings_reach_identity_and_constructor(plan, tmp_path, s
     assert test["processor_names"] == ["example.TestProcessor"]
     assert main["processor_options"] == ({"main": "changed"} if scope == "main" else {})
     assert test["processor_options"] == {"test": "changed" if scope == "test" else "yes"}
+
+
+@pytest.mark.parametrize("test_roots", [[], ["test-resources"], None])
+def test_processor_output_views_survive_cache_without_scope_leaks(plan, tmp_path, test_roots):
+    lib, app = modules_plan(plan).modules
+    processor = [str(tmp_path / "processor.jar")]
+    lib.update(processor_entries=processor, processor_output_roots=["lib-resources"])
+    app.update(processor_entries=processor, processor_output_roots=["main-resources"],
+               test_source_roots=["test-sources"], test_compiler={"processor_entries": processor})
+    if test_roots is not None:
+        app["test_compiler"]["processor_output_roots"] = test_roots
+    world = world_for(replace(plan, modules=(lib, app)))
+    saved = json.loads(json.dumps(shared.test_compilation_configuration(world)))
+    _, compiler = shared.open_compile_session(
+        saved, store=JdtWorkspaceStore(tmp_path / "cache"), project_root=plan.project_root,
+        module_root=Path(app["module_root"]), resource_modules=world.modules,
+        candidate=SimpleNamespace(root=tmp_path / "candidate"),
+        worker_java=SimpleNamespace(home=tmp_path / "worker-jdk", major=21),
+    )
+    views = {project.name: list(outputs) for project, (_, outputs) in compiler._processor_resource_scopes().items()}
+    assert views == {module_name(lib["module_root"]): ["lib-resources"],
+                     module_name(app["module_root"]): ["main-resources"],
+                     module_name(app["module_root"]) + "_test": test_roots or []}
 
 
 def test_runtime_metadata_never_enters_either_compilation_configuration(plan):

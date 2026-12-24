@@ -39,6 +39,23 @@ Fast Test 与应用启动共用此实现，初始化失败时先关闭 Worker，
 
 ## 开发编译配置策略
 
+只提供 JUnit 3.x 的项目可直接用自己的 TestSuite / TestResult 运行 TestCase 类、
+公开静态 suite() 或单个 test 方法，保留实际执行数、断言失败和异常。不会下载或
+替换成 JUnit 4；已有 JUnitCore 时仍由 JUnit 4 的兼容路径执行。
+
+### 监听器按执行范围注册
+
+Maven Surefire/Failsafe 的 `properties.listener` 和 Gradle 所选 `Test` 任务的
+`useTestNG { listeners ... }` 复用现有测试配置缓存。只缓存声明，不缓存实例或上一次回调结果。
+每次选测在独立 JVM 中按接口注册：JUnit 4 交给 `JUnitCore`，TestNG 把监听器类列表交给
+`setListenerClasses`，joLink 单独统计结果。JUnit Platform 的 SPI、TestNG 的注解和 SPI 仍由框架发现。
+同一显式列表内重复类名只注册一次；监听器类缺失或类型错误会报运行错误，不切换编译器。
+
+这不等于回放 Maven/Gradle 整个生命周期。Gradle 构建进程里的 `beforeTest`、`afterTest`
+闭包不是 TestNG 监听器，独立 Runner 不执行这些闭包。见[实际回调及跨进程复用测试](../tests/e2e/test_listener_lifecycle.py)。
+
+### 编译流程
+
 - Maven main/test编译配置由Probe根据实际生命周期执行计划选择，而非固定读取
   `default-compile/default-testCompile`或按POM顺序合并全部execution。
   禁用项及不在当前编译阶段内的项不参与；自定义ID和配置等价的重复执行可用。
@@ -109,7 +126,7 @@ Runner 17 冲突、显式 JDK 21 恢复、Fast Test 无改动复用及增量失�
 只持久化明确的环境覆盖与删除，不缓存整个宿主环境。重开MCP后，普通继承变量来自
 新进程；Maven已知POM/父POM/settings等配置中的`${env.NAME}`引用纳入现有缓存输入。
 运行配置变化会刷新模型，但不加入JDT编译身份；编译配置和源码未变则复用class。
-旧Test模型升为v11后首次重新Probe，不删除JDT workspace。
+Maven Fast Test 模型升级后首次重新 Probe，不删除 JDT workspace。
 
 Gradle仍沿用已有配置输入追踪；任意脚本隐式读取其他环境变量/外部文件的完整失效追踪
 未因此解决。当前测试执行配置与开发调度策略如下，不等同于完整Maven CI生命周期。
@@ -130,6 +147,51 @@ Probe保存Surefire `test`、Failsafe `integration-test`执行项的有效配置
 测试JVM和已有运行字段；properties/include/exclude文件纳入配置输入。JUnit4 category、
 JUnit5 tag/engine/configurationParameters及TestNG group通过框架API执行；过滤后完全
 没有匹配测试仍报告失败。Gradle已导出的JUnit Platform tags/engines复用同一Runner接线。
+
+Maven Probe `0.1.0-fasttest103`（Fast Test 模型 v46）按同一份
+[参数分类](../src/jolink_runtime/launch/maven_test_parameters.py)处理 Surefire 与 Failsafe：
+
+- 每个执行项单独决定测试 JVM：本次调用的 `java_home` 优先，其次为插件 `jvm`、
+  `jdkToolchain`、Maven 当前工具链和项目默认测试 JVM。`build_java_home` 仍只指定构建 JDK。
+  显式工具链缺失只影响选中它的测试，可以传 `java_home` 运行，不改变缓存的项目配置。
+- `useManifestOnlyJar=false` 通过普通 `-cp` 启动；默认使用路径 JAR。Runner 仍使用系统类加载器，
+  不复刻 Surefire 的隔离加载器。显式普通 classpath 在 Windows JDK 8 上可能达到系统命令行上限。
+- `additionalClasspathDependencies` 由 Maven 解析外部依赖及传递运行依赖，不套用项目 BOM，
+  和 `additionalClasspathElements` 一起追加在测试 classpath 末尾，不进入编译或应用 classpath。
+- Maven 用户属性优先于测试配置中的同名系统属性；支持该开关的插件可用
+  `promoteUserPropertiesToSystemProperties=false` 关闭。Probe 内部参数不会传入测试。
+- 显式选测使用开发模式的调度和输出，不重现 CI 重试、上次失败列表或自定义报表。
+  `not_applied_test_settings` 提示有差异的执行参数。显式输出目录与项目标准路径一致时仍映射到私有产物。
+  TestNG 套件 XML、自定义工厂、扫描依赖中测试、非默认输出布局等仍需原生流程；
+  不自动启动整条 Maven 生命周期。
+
+[参数审计](../tests/unit/test_maven_test_parameter_coverage.py)检查离线清单和本机 Maven 仓库的插件描述符；
+可用 `JOLINK_TEST_MAVEN_REPO` 指向其他缓存。分类覆盖不代表所有选项都能等价执行。
+参见[原生 Maven 与真实 MCP 对照](../tests/e2e/test_maven_test_parameters.py)。
+
+Maven Probe `0.1.0-fasttest97`（Maven Fast Test 模型 v42）按 Surefire/Failsafe 各自的
+执行配置解析 `classpathDependencyExcludes` 和 `classpathDependencyScopeExclude`。
+精确的 `groupId:artifactId` 与 scope 直接交给 Maven 核心匹配，通配符、类型或版本等
+复杂模式使用测试插件自己的匹配器，离线时需要已缓存相应插件依赖。运行每组选测时，
+只从项目依赖中移除匹配项（含 Reactor 模块对应的私有输出和资源），不连带删除其
+传递依赖，不影响编译、应用 JVM 或其他执行组。旧测试模型会重新探测一次。
+
+Runner 不再按 JVM 参数个数拒绝启动。Windows 上按实际命令行长度判断，JDK 9 及以上
+可以通过参数文件传递长命令，JDK 8 默认使用路径 JAR，受操作系统命令行长度限制。
+见[真实 MCP 与原生 Maven 对照](../tests/e2e/test_maven_test_classpath_filters.py)。
+
+2026-12-10：Maven Probe 从当前 Surefire/Failsafe 版本的参数描述读取项目／用户属性绑定。
+因此只在 POM properties 中声明 `argLine`、`groups/excludedGroups` 或其他已有运行参数，
+也会进入实际 Runner；不再要求另写一份插件 configuration。显式插件／execution 配置
+仍按 Maven 合并顺序生效。该配置不传给应用 JVM。
+准备输入刷新后若编译配置不变，复用当前 Worker；详情见[准备与复用](maven-source-preparation.zh-CN.md)。
+
+Maven 和 Gradle 的测试 Runner 共用 Mockito 预加载逻辑，避免在禁止动态挂载的环境中
+等待或初始化失败。启动每组测试前，优先沿用 JVM 参数或环境变量中已配置的 Mockito /
+Byte Buddy Agent。否则从该组测试 classpath 中选择带有 Mockito 启动入口的
+`mockito-core-*.jar`；早期 Mockito 5 没有该入口时，使用项目已解析的
+`byte-buddy-agent-*.jar`。没有匹配的 Agent 时保持原行为，不额外下载或修改项目配置。
+自动添加的 `-javaagent` 只用于这组测试，不影响应用启动、restart 或 JDT Worker。
 
 Maven层的parallel/threadCount/fork/retry等不再阻断显式测试。每个配置组使用一个临时
 Runner，未复现的策略返回`not_applied_test_settings`；这不代表并发/重试行为已经验证。
@@ -356,9 +418,47 @@ JDT Worker、Probe模型及编译缓存；工具改名不改变缓存身份。�
 去重；初始化之后的无改动扫描或显式文件提示不会把已有计数覆盖成 0。
 `source_file_count` 仍表示调用者传入的 `source_files` 数量，不代表自动检测到的变化数量。
 
+### 查看本次编译用了哪套 Java
+
+Fast Test 用 `java_fast_test(action="result", test_run_id=...)` 查看 `compile_details`；
+应用启动及 restart 用 `java_status(action="status", details=true)`。启动编译失败时看
+`launch_error.compile_details`。常规轮询不展开这些信息。
+
+- `environment.build_jdk` 是 joLink 选择的构建 JDK，`source` 表示显式参数、IDEA、`JAVA_HOME` 或 `PATH`。
+  `build_jvm` 是生成当前模型时 Maven Probe 或 Gradle daemon 实际报告的 JVM；复用模型不等于再次运行 Probe。
+- `main` / `test` 分列编译器、系统库所在的 JDK 和 `source` / `target` / `release`。
+  多模块见 `modules`。例如 `target=8`、`target_jdk=17`、`release=null` 表示生成 Java 8 字节码，
+  但使用 JDK 17 的系统库。指定 `release` 时还要结合它判断可见的 API。
+- `worker_java` 只用于运行 JDT；测试 Runner 通过握手报告 `test_jvm`，应用进程使用
+  `application_jvm`。编译失败、没进测试时 `test_jvm.started=false`；应用是否就绪仍看 `startup_state`。
+- `cache_reason` 为 `memory` 或 `disk` 时模型来自缓存；`build_jdk_changed` 可对照
+  `previous_build_java_home`。工作区另看 `workspace_reused` 与 `workspace_reason`。
+  同一 JDK 换来源不会单独触发重建，构建文件明确引用的环境变量仍按配置输入跟踪。
+- `timing_ms` 只记录本次进入的步骤：`workspace_cleanup`、`source_prepare`、`worker_start`、
+  `jdt_compile`、`native_compile` 和 `native_fallback`。每项为本次累计的墙钟毫秒数，
+  失败也计时。回退包含其中的原生编译，不要与 `native_compile` 或 `bootstrap_ms` 相加。
+
 Maven 资源缓存按 Probe 导出的目录、includes/excludes 跟踪匹配文件。源码目录只声明
 `**/*.xml` 为资源时，Java 或无关临时文件变化不会使资源准备失效；匹配资源的增删改
 仍会刷新准备结果。旧版缓存会重新导出一次模型以取得筛选条件，不主动清除 JDT 输出。
+
+### 失败诊断与本地证据
+
+Probe、Worker、原生编译、Runner 或应用启动失败时，先看返回中的 `diagnostic`（项目启动在
+`launch_error` 下）。后台任务在 `java_status(action="status")` 的 `fast_test`、`launch_error`
+或 `last_reload` 中保留简短摘要，结合原有操作 ID 判断属于哪次请求。重复读取不会消费诊断。
+继续调查用上面的 result 或详细状态查询；`logs(source="build")` 只对应当前应用启动的
+`build.log`，并非 Fast Test 或原生回退的日志。
+
+- JDT 和原生编译都失败时，原有 `diagnostics` 保留 JDT 源码定位，
+  `diagnostic.native_failure` 提供原生退出码和日志摘录。仅有 `last_output` 时，
+  它是最后的控制台输出，不一定是根因。归档不可写时，仍返回内存中的诊断。
+- `diagnostic_file` 指向编译工作区之外的本地 `summary.json`。本轮实际回退并成功时，
+  归档标记为 `recovered`，详版的 `compile_details.fallback_file` 给出位置。
+  命中历史后端选择、普通源码错误、测试断言失败、主动取消不会因此新建归档。
+- 归档目录为 joLink 缓存下的 `diagnostics/`，按最近 50 份、总计 100 MiB 轮换；
+  每份日志副本最多 1 MiB，截断时标记 `truncated`。本地证据会过滤常见凭据，
+  但可能仍含业务信息或本机路径。不会自动上传，公开分享前请检查内容。
 
 ## 已验证
 

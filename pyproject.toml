@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jolink-runtime"
-version = "0.1.0a10"
+version = "0.1.0a14"
 description = "Local runtime evidence and debugging for coding agents"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
@@ -21,6 +21,8 @@ dependencies = [
 
 [project.scripts]
 jolink-runtime = "jolink_runtime.transport.stdio:main"
+jolink-discovery = "jolink_runtime.discovery_hook:main"
+jolink-diagnostics = "jolink_runtime.diagnostics.issue:main"
 
 [project.optional-dependencies]
 dev = [

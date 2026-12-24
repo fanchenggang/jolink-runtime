@@ -30,39 +30,33 @@ provider, or separate agent application.
 ```text
 Follow this guide:
 https://github.com/L1ch404/jolink-runtime/blob/main/INSTALL.md
-Install joLink MCP and its English Skill for my current agent.
-Enable the global Java change-verification rule for this agent across projects.
-Use user-level installation by default and preserve existing configuration.
-Check the saved configuration, Skill and rule. If a client UI action or reload is needed,
-stop and tell me what to do; leave connection and rule-loading verification to a chat after reloading.
+Read the common steps and only the linked guide for my current client. Install joLink MCP.
+Enable the optional local Java discovery hook for this agent: remind on prompts 1, 6, 11, … or at session start if per-prompt context is unsupported.
+Install only supported components at user scope. Preserve existing settings and do not write global rules.
+Check the saved configuration and selected components. If review or reload is needed, stop and tell me what to do.
+Leave connection and loading checks to a new chat.
 ```
 
-> [!WARNING]
-> Following the prompt above adds a global Java verification rule to your current agent, applying across projects.
-> This encourages the agent to perform additional tests and runtime checks, which may increase token usage and task completion time.
-> If you do not want this global rule, remove the line that enables it before sending the prompt.
+> [!NOTE]
+> On supported clients, this prompt registers a user-level command hook. It checks the local workspace
+> for Maven, Gradle or Java source directories and adds a short hint on the schedule above.
+> It does not store or send conversations or run tests.
+> On startup, joLink refreshes only installed, unmodified hook scripts from the package. It does not change client settings.
 
-3. If the agent reports that a reload is needed, reconnect MCP or restart the client
-   as instructed, then open a new chat. Configuration complete but not yet loaded
-   is not an installation failure. In the loaded chat, you can send:
+3. Review the hook if prompted. Reconnect MCP or restart the client as needed, then open a new chat in a Java project:
 
 ```text
-Verify the existing joLink MCP and jolink-java Skill in this client without reinstalling them.
-Call the joLink status tool exposed by this client once, and check its Skill list or loading facility.
-If I enabled it, also check whether the global Java change-verification rule is loaded through the client's native instructions view.
-If anything is unavailable or its loading cannot be confirmed, report it and stop; do not write a standalone verification script.
+Verify the existing joLink MCP in this client without reinstalling it.
+Call the joLink status tool exposed by this client once.
+If installed, check the discovery hook's review and execution status through the client's hook list or logs.
+If anything cannot be confirmed, report it and stop; do not write a standalone verification script.
 Do not start applications or run tests.
 ```
 
-The guide provides official client-specific locations and examples for Codex,
-Claude Code, Cursor, VS Code/Copilot, CodeBuddy, Gemini CLI, OpenCode, Cline,
-Roo Code, Windsurf and Kiro. All start MCP with `uvx jolink-runtime@latest` and use the same
-[English Skill](skills/jolink-java/SKILL.md); no plugin bundle or universal installer
-is required. MCP performs the work; the Skill explains the workflows; the optional
-[global verification rule](rules/jolink-java-verification.md) makes proportionate
-Java verification part of implementation tasks across projects. The prompt above
-explicitly enables it; remove that line if you only want MCP and the Skill.
-The guide also covers uv setup, preserving configuration, reconnection and verification.
+The guide covers Codex, Claude Code, Cursor, VS Code/Copilot, CodeBuddy, Gemini CLI, OpenCode, Cline, Roo Code, Windsurf and Kiro.
+MCP runs via `uvx jolink-runtime@latest`.
+The [discovery hook](src/jolink_runtime/discovery_hook.py) offers reminders, not a connection check.
+Clients without a suitable hook can still use MCP. Existing global rules from older installs are left untouched.
 
 For Chinese instructions, use [the Chinese installation guide](https://github.com/L1ch404/jolink-runtime/blob/main/INSTALL.zh-CN.md).
 
@@ -232,6 +226,23 @@ Read the local file at the path above when diagnosing joLink itself. A diagnosti
 failure never prevents the MCP server from starting. The file is limited to
 4 MiB with three rotated backups; stdout remains untouched.
 
+On failure, start with the returned `diagnostic` or the operation summary in
+`java_status(action=status)`. If `outcome=unknown`, the operation may already
+have taken effect. Verify behavior before repeating an evaluation or HotSwap.
+When present, `diagnostic_file` points to a local `summary.json`, not a public report.
+
+Use the bundled `jolink-diagnostics` command to draft a GitHub issue. From the
+repository root, run this against the current checkout:
+
+```sh
+uvx --from . jolink-diagnostics "/path/to/summary.json" --output issue.md
+```
+
+The command reads selected fields from the index only. It does not include raw
+logs, source, expressions or local paths, and never uploads anything. Omit
+`--output` to preview. Review the draft and add reproduction steps and expected
+behavior before sharing.
+
 `java_status(action=status)` is a compact overview: readiness, process/debug state,
 active operation and recent restart/Test summaries. Read `java_status(action=status, details=true)`
 for current launch errors, full `last_reload`, compiler/cache settings and timings.
@@ -302,7 +313,7 @@ These actions support:
 Current package version:
 
 ```text
-0.1.0a10
+0.1.0a14
 ```
 
 Status:
@@ -430,18 +441,23 @@ The product uses Eclipse 4.40 / JDT 3.46 with matching APT bundles. Its Worker
 targets Java 17 bytecode and defaults to a private, pinned Temurin 21 runtime,
 installed once in the user cache. Maven/Gradle and application/test JVMs keep
 their project JDKs. `JOLINK_WORKER_JAVA_HOME` can select a corporate-provided
-64-bit JDK 17+ instead. Old Lombok 1.18.20 compatibility issues remain recorded,
-not silently fixed by replacing project dependencies. See
-[JDT 3.46 and private Worker JDK](docs/jdt-346-upgrade.zh-CN.md) for offline setup
+compatible 64-bit Java runtime instead, including a full JDK for processors that
+need JDK-only APIs. MCP prefetches the pinned Lombok 1.18.48 agent in the
+background at startup. Only JDT builds using Lombok load it. Project dependencies and native builds are
+unchanged. Generated annotations and Jackson properties may differ; verify
+contract-sensitive behavior with the native build. See
+[JDT 3.46 and private Worker runtime](docs/jdt-346-upgrade.zh-CN.md) for offline setup
 and actual compatibility results.
 
-First-time JDK/Eclipse downloads use their pinned official URLs by default.
-Set `JOLINK_DOWNLOAD_MIRROR=cn` to try TUNA, then the joLink mirror at
-`https://7355608.net/jolink/assets`, then upstream on connection/transfer failure.
+First-time JRE, Eclipse and Lombok downloads use their pinned official URLs by default.
+With `JOLINK_DOWNLOAD_MIRROR=cn`, the Worker JRE uses the joLink mirror at
+`https://7355608.net/jolink/assets` first, while Eclipse JARs use TUNA first.
+Both fall back to the other mirror and then to the official source. Lombok
+tries Aliyun, Huawei Cloud and then Maven Central in this mode.
 A custom mirror base URL uses that mirror followed by upstream; `official`
 (or an empty value) uses upstream only. No IP/geolocation detection is performed.
-Existing SHA256 checks and installed caches are unaffected. TUNA access was
-blocked during local verification; selecting `cn` does not guarantee its availability.
+Existing SHA256 checks and installed caches are unaffected. The joLink mirror
+logs download requests, including source IPs, for troubleshooting and statistics.
 See [runtime mirror setup](docs/runtime-download-mirror.zh-CN.md).
 
 The imported IDEA Make/Build flag does not cause Maven or Gradle compilation.
@@ -547,7 +563,7 @@ without sending it.
 
 ## Runtime safety
 
-joLink `0.1.0a10` is designed for local, trusted development environments.
+joLink `0.1.0a14` is designed for local, trusted development environments.
 
 Current safety boundaries:
 
@@ -591,9 +607,7 @@ Description: No description
 ```
 
 Use the host's tool-definition loading/search facility to obtain the actual schema.
-Do not infer arguments from a tool name alone. The independently installed
-`jolink-java` Skill provides a discovery and workflow entry point; it does not
-replace the MCP connection or guarantee tool selection. Follow the
+Do not infer arguments from a tool name alone. Follow the
 [installation guide](https://github.com/L1ch404/jolink-runtime/blob/main/INSTALL.md) for the specific CodeBuddy surface (CLI, IDE or
 editor plugin), rather than assuming their configuration files are interchangeable.
 

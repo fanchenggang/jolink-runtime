@@ -1,15 +1,18 @@
 """Offline guardrails for the release harness, not for upstream project behavior."""
+import asyncio
 import json
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.java_regression import __main__ as cli
-from scripts.java_regression.cases import Case, apply_edit, cases, checkout, git, has_marker
-from scripts.java_regression.measure import Memory, native_command, xml_results
+from scripts.java_regression.cases import Case, apply_edit, cases, checkout, git, has_marker, java_home
+from scripts.java_regression.measure import Memory, fast_test, native_command, xml_results
 from scripts.java_regression.report import classify, summarize
 
 
@@ -21,19 +24,46 @@ def example(**kwargs):
 
 def test_release_suites_keep_original_cohorts_and_support_additions():
     all_cases = cases()
-    for name, size in (("jre-40", 40), ("jre-60", 60)):
+    sizes = {"jre-40": 40, "jre-60": 60, "jre-25": 25, "blind-9": 9}
+    for name, size in sizes.items():
         cohort = [c for c in all_cases if c.suite == name]
         assert len({c.repo for c in cohort}) == size
         assert len({c.commit for c in cohort}) == size
-    assert len({c.repo for c in cases(suites=["jre-40", "jre-60"])}) == 100
+    assert len({c.repo.lower() for c in cases(suites=sizes)}) == sum(sizes.values())
+    assert all(not c.reference_only for c in cases(suites=["blind-9"]))
     assert cases(projects=["spring-guides/gs-rest-service"], suites=["jre-40"])[0].root == "complete"
 
 
 @pytest.mark.parametrize("change", [{"commit": "main"}, {"commit": "abc123"}, {"root":"../other"},
-                                     {"edit":"/tmp/X.java:1"}, {"edit":"A.java:0"}])
+                                     {"edit":"/tmp/X.java:1"}, {"edit":"A.java:0"}, {"edit": ""}])
 def test_bad_pins_and_escaping_edits_fail_before_execution(change):
     with pytest.raises(ValueError):
         example(**change)
+
+
+def test_gradle_managed_macos_jdk_is_discoverable(tmp_path, monkeypatch):
+    home = tmp_path / ".gradle/jdks/vendor/jdk-bundle/Contents/Home"
+    (home / "bin").mkdir(parents=True)
+    (home / "bin" / ("javac.exe" if sys.platform == "win32" else "javac")).touch()
+    (home / "release").write_text('JAVA_VERSION="47.0.1"')
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("JAVA47_HOME", raising=False)
+    assert java_home(47) == home.resolve()
+
+
+@pytest.mark.parametrize("step, newline", [(b"  ", b"\n"), (b"    ", b"\n"), (b"\t", b"\r\n")])
+def test_marker_follows_java_block_layout_without_accumulating(tmp_path, step, newline):
+    path = tmp_path / "Add.java"
+    case = example(edit="Add.java:2")
+    original = [b"class Add {", step + b"int add() {", b"", step * 2 + b"return 1;", step + b"}", b"}", b""]
+    path.write_bytes(newline.join(original))
+    first = apply_edit(case, tmp_path, 1)
+    second = apply_edit(case, tmp_path, 2)
+    assert first.encode() not in path.read_bytes()
+    assert path.read_bytes().split(newline) == [
+        *original[:2], step * 2 + b'if (java.lang.Boolean.getBoolean("' + second.encode() + b'")) {',
+        step * 3 + b"throw new java.lang.AssertionError();", step * 2 + b"}", *original[2:]
+    ]
 
 
 def test_pinned_git_objects_and_identical_non_accumulating_edits(tmp_path):
@@ -84,12 +114,40 @@ def test_native_commands_target_selected_scope(tmp_path):
     assert native_command(example(build="gradle", task="testJava25"), tmp_path, False)[-3] == "testJava25"
 
 
-def test_outer_timeout_preserves_current_gradle_stage_without_overriding_test_java(tmp_path):
-    import asyncio
-    import os
-    from types import SimpleNamespace
-    from scripts.java_regression.measure import fast_test
+def test_reactor_extra_tests_only_satisfy_the_native_upstream(tmp_path):
+    case = example(module="app", native_extra_tests=["lib.SupportTest"])
+    command = native_command(case, tmp_path, False)
+    assert [arg for arg in command if arg.startswith("-Dtest=")] == ["-Dtest=lib.SupportTest,pkg.AddTest"]
+    assert "-am" in command
+    assert "SupportTest" not in cli.environment(case, tmp_path, False)["MAVEN_ARGS"]
+    report = tmp_path / "TEST-results.xml"
+    report.write_text('<testsuite><testcase classname="lib.SupportTest"/>'
+                      '<testcase classname="pkg.AddTest"/></testsuite>')
+    assert xml_results([report], case.test)["tests"] == 1
 
+
+def test_fast_test_keeps_runner_error_without_requesting_upstream_tests(tmp_path):
+    case = example(module="app", native_extra_tests=["lib.SupportTest"])
+    log = tmp_path / "mcp.log"
+    log.touch()
+
+    class FailedRunner:
+        async def call_tool(self, tool, args):
+            if args.get("action") != "result":
+                assert args["tests"] == [case.test]
+                return SimpleNamespace(structuredContent={"test_run_id": "test_1"})
+            return SimpleNamespace(structuredContent={
+                "status": "failed", "error_code": "TEST_RUNNER_FAILED",
+                "error_type": "java.lang.ClassNotFoundException", "message": "pkg.Missing",
+            })
+
+    row = asyncio.run(fast_test(FailedRunner(), case, tmp_path, tmp_path,
+                                SimpleNamespace(pid=os.getpid()), log, SimpleNamespace(timeout=5)))
+    assert not row["passed"]
+    assert (row["error_type"], row["message"]) == ("java.lang.ClassNotFoundException", "pkg.Missing")
+
+
+def test_outer_timeout_preserves_current_gradle_stage_without_overriding_test_java(tmp_path):
     log = tmp_path / "mcp.log"
     log.write_text("gradle.phase operation=old stage=settings\n")
     class Slow:
@@ -113,6 +171,18 @@ def test_no_false_green_from_empty_skipped_or_failed_reports(tmp_path):
                       '<skipped/></testcase><testcase classname="pkg.AddTest"><error/></testcase></testsuite>')
     assert xml_results([report], "pkg.AddTest") == dict(tests=2, passed_count=0, failed_count=1, skipped_count=1)
     assert xml_results([], "pkg.AddTest")["tests"] == 0
+
+
+def test_testng_mirror_counts_once_without_collapsing_parameterized_tests(tmp_path):
+    report = tmp_path / "TEST-pkg.AddTest.xml"
+    mirror = tmp_path / "junitreports" / report.name
+    mirror.parent.mkdir()
+    xml = '<testsuite>' + '<testcase classname="pkg.AddTest" name="add"/>' * 2 + '</testsuite>'
+    report.write_text(xml)
+    mirror.write_text(xml)
+    assert xml_results([report, mirror], "pkg.AddTest")["passed_count"] == 2
+    # Only fresh files are supplied. Don't hide results behind a stale parent.
+    assert xml_results([mirror], "pkg.AddTest")["passed_count"] == 2
 
 
 def test_jdt_rss_excludes_test_jvm_and_unobserved_builds():
@@ -162,9 +232,22 @@ def test_listing_never_starts_a_run(tmp_path, monkeypatch, capsys):
     assert not (tmp_path / "results").exists()
 
 
+def test_reference_pins_are_visible_but_not_executable(tmp_path, monkeypatch, capsys):
+    only = example(edit="", reference_only="requires isolated review")
+    monkeypatch.setattr(cli, "cases", lambda **kw: [only])
+    monkeypatch.setattr(cli, "execute", lambda *args: pytest.fail("must not run reference cases"))
+    assert cli.main(["--list"]) == 0
+    assert "reference only: requires isolated review" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--run-release", "--out", str(tmp_path / "results")])
+    assert exc.value.code == 2
+    assert not (tmp_path / "results").exists()
+
+
 def test_resume_retries_only_failures_and_reports_each_project_once(tmp_path, monkeypatch):
     runs = []
-    cases = [example(repo="first/repo"), example(repo="second/repo")]
+    cases = [example(repo="first/repo"), example(edit="", reference_only="not executable"),
+             example(repo="second/repo")]
     monkeypatch.setattr(cli, "cases", lambda **kw: cases)
     monkeypatch.setattr(cli, "git", lambda *args: "revision")
 

@@ -17,7 +17,8 @@ from .controller import LaunchCancelled, LaunchContext, LaunchControlError, Laun
 from .jdt_compile_session import JdtCompileError
 from .project_session import JavaProjectSession, ProjectSessionError
 from .startup_timing import StartupTimings
-from .toolchain import java_executable_path
+from . import compile_observation as observation
+from .toolchain import JavaToolchainCandidate, java_executable_path
 
 
 def restart_request(request, action):
@@ -99,6 +100,7 @@ def await_project_restart(runtime, initial, attempt, *, reason, timing, started)
     attempt.startup_ms = round((time.monotonic() - started) * 1000, 1)
     payload.pop("active_operation", None)
     payload.pop("last_reload", None)
+    payload.pop("compile_details", None)  # Already on the session, not a second copy in last_reload.
     error = str(payload.pop("error", ""))
     ok = bool(payload.pop("ok", False))
     return RuntimeResult(ok=ok, error=error, data={
@@ -161,6 +163,14 @@ def _launch_compiled(
     session.retain_directory(attempt_directory)
     try:
         context.transition(LaunchPhase.RESOLVING_BUILD)
+        environment = session.compile_details.get("environment", {})
+        if app := environment.get("application_jvm"):
+            if request.java_home and (str(request.java_home) != app["home"] or app["source"] != "java_home"):
+                jdk = JavaToolchainCandidate.from_home(request.java_home, "java_home")
+                environment["application_jvm"] = observation.java_info(jdk.home, jdk.source, jdk.major_version)
+            else:
+                environment["application_jvm"] = {k: v for k, v in app.items() if k != "started"}
+        context.set_compile_details(session.compile_details)
         context.transition(LaunchPhase.RESOLVING_RUNTIME)
         current = session.generations.current
         if current is None:
@@ -264,12 +274,7 @@ def _launch_compiled(
                         (time.monotonic() - started) * 1000,
                     )
                 if startup_state == "failed" or process_state == "exited":
-                    raise LaunchPipelineFailure(
-                        LaunchErrorCode.JVM_START_FAILED,
-                        "The selected generation failed during restart.",
-                        retryable=True,
-                        suggested_next_step="Inspect Runtime logs.",
-                    )
+                    raise LaunchPipelineFailure.jvm_start(exit_code=selected_process.exit_code)
                 if not timeout_marked and time.monotonic() >= deadline:
                     selected_process.mark_startup_wait_timed_out()
                     timeout_marked = True
@@ -299,16 +304,7 @@ def _launch_compiled(
     except ProcessStartCancelledError as error:
         raise LaunchCancelled(str(error)) from error
     except ProcessStartupError as error:
-        raise LaunchPipelineFailure(
-            LaunchErrorCode.JVM_START_FAILED,
-            str(error),
-            retryable=True,
-            suggested_next_step="Inspect logs before retrying restart.",
-            context={
-                "failure_type": error.failure_type,
-                "cleanup_settled": error.cleanup_settled,
-            },
-        ) from error
+        raise LaunchPipelineFailure.jvm_start(error) from error
     finally:
         if process is None:
             with runtime._project_state_lock:
@@ -322,6 +318,7 @@ def _launch_compiled(
                     and stop_result.get("status")
                     in {"stopped", "not_running"}
                 ):
+                    context.process_stopped()
                     with runtime._project_state_lock:
                         runtime._project_processes.pop(
                             context.attempt_id, None

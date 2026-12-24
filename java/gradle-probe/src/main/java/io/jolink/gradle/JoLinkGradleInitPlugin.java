@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.MessageDigest;
@@ -43,7 +44,7 @@ import org.gradle.api.artifacts.result.ResolvedComponentResult;
 /** Private init-plugin spike that exports facts from evaluated Gradle tasks. */
 public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
     private static final String SCHEMA = "jolink.gradle-build-world-probe.v1";
-    private static final String VERSION = "0.1.0-modules28-fork1";
+    private static final String VERSION = "0.1.0-modules37-fork1";
     private Map<String, String> invocationProperties;
     private final JavaCompileActions compileActions = new JavaCompileActions();
     private String requestId;
@@ -117,6 +118,11 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         gradle.projectsEvaluated(build -> {
             phase("task_graph");
             if (!nativeCompilation) GradleConfigurationInputs.capture(build, outputPath(), scriptInputs);
+            else if (build.getParent() == null) {
+                CompilationStages.bind(build, invocationProperties);
+                if (!JavaTaskCompatibility.since("6.8"))
+                    CompositeProjects.routeIncludedTasks(build, exportTaskName + "_included");
+            }
         });
     }
 
@@ -129,10 +135,25 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
             if (task == null) break;
             outputs.put(task, outputPath().resolveSibling("producer-" + i + ".json"));
         }
-        if (outputs.isEmpty()) return;
+        boolean recordOutputs = Boolean.parseBoolean(property("jolink.gradle.recordOutputs", "false"));
+        if (outputs.isEmpty() && !recordOutputs) return;
         gradle.getTaskGraph().afterTask(task -> {
+            if (task.getState().getFailure() != null) return;
+            if (recordOutputs && (task.getDidWork() || "FROM-CACHE".equals(task.getState().getSkipMessage()))) {
+                // The producer may be an indirect dependency, not one of the
+                // selected SourceSets. Report declarations, not a file-tree scan.
+                try {
+                    Set<File> roots = task.getOutputs().getFiles().getFiles();
+                    if (!roots.isEmpty()) {
+                        Path report = outputPath().resolveSibling("native-outputs.jsonl");
+                        Files.write(report, (json(orderedFiles(roots)) + "\n").getBytes(StandardCharsets.UTF_8),
+                                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                    }
+                } catch (IOException e) { throw new GradleException("Cannot record Gradle task outputs", e); }
+            }
+            if (outputs.isEmpty()) return;
             Path file = outputs.get(CompositeProjects.buildPath(task.getProject()) + task.getPath());
-            if (file == null || task.getState().getFailure() != null) return;
+            if (file == null) return;
             Map<String, Object> facts = new LinkedHashMap<>();
             DeclaredOutputs.Inputs inputs = new DeclaredOutputs.Inputs();
             inputs.read(task.getInputs().getFiles());
@@ -201,7 +222,8 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
                 target = match.getKey();
                 selection = exportScope.equals("test") ? selectTests(target, match.getValue()) : null;
                 phase("dependency_resolution");
-                graph = new GradleModuleGraph(target, entrySet(target, match.getValue()), selection);
+                graph = new GradleModuleGraph(target, entrySet(target, match.getValue()), selection,
+                        property("jolink.gradle.mainClass", ""));
                 phase("producer_selection");
             }
             List<Object> resources = new ArrayList<>();
@@ -211,7 +233,11 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
                         Task copy = module.getTasks().getByName(s.getProcessResourcesTaskName());
                         Task compile = module.getTasks().getByName(s.getCompileJavaTaskName());
                         if (compile instanceof JavaCompile) {
-                            for (Task producer : JavaCompileActions.sourceProducers((JavaCompile) compile)) {
+                            for (Task producer : graph.stages.compilerInputs.get(compile))
+                                resources.add(CompositeProjects.taskReference(project, producer));
+                            Set<Task> producers = graph.stages.early.get(compile);
+                            if (producers == null) continue;
+                            for (Task producer : producers) {
                                 // A generator can write resources too. Prepare it
                                 // before Copy and the model snapshot, but preserve
                                 // resource -> generator dependencies already in
@@ -443,6 +469,7 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         root.put("projectPath", project.getPath());
         root.put("projectName", project.getName());
         root.put("projectDirectory", canonical(project.getProjectDir()));
+        root.put("buildDirectory", canonical(project.getBuildDir()));
         root.put("rootDirectory", canonical(project.getRootDir()));
         root.put("gradleDaemonJavaHome", canonical(new File(
                 System.getProperty("java.home"))));
@@ -523,7 +550,7 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
     private Map<String, Object> compileTask(JavaCompile task, GradleModuleGraph graph)
             throws Exception {
         Map<String, Object> result = new LinkedHashMap<>();
-        compileActions.describe(task, result);
+        compileActions.describe(task, result, graph.stages);
         if (ErrorPronePatching.inPlace((List<String>) result.get("compilerArgsPrivate")))
             throw boundary("ERROR_PRONE_IN_PLACE", ErrorPronePatching.MESSAGE);
         result.put("taskPath", task.getPath());
@@ -551,6 +578,7 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
         File generated = JavaTaskCompatibility.generated(task);
         result.put("generatedSourceOutputDirectory", generated == null ? null : canonical(generated));
         File fallbackHome = task.getOptions().getForkOptions().getJavaHome();
+        result.put("compilerJdkSource", fallbackHome == null ? "gradle_daemon" : "gradle_fork");
         if (fallbackHome == null) fallbackHome = currentJavaHome();
         JavaTaskCompatibility.compiler(task, fallbackHome, result);
         return result;
@@ -637,8 +665,8 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
 
         result.put("includePatterns", sorted(
                 task.getFilter().getIncludePatterns()));
-        result.put("excludePatterns", sorted(
-                task.getFilter().getExcludePatterns()));
+        result.put("excludePatterns", JavaTaskCompatibility.since("5.0")
+                ? sorted(task.getFilter().getExcludePatterns()) : Collections.emptyList());
         if (task.getOptions() instanceof JUnitPlatformOptions) {
             JUnitPlatformOptions options =
                     (JUnitPlatformOptions) task.getOptions();
@@ -651,6 +679,14 @@ public final class JoLinkGradleInitPlugin implements Plugin<Gradle> {
             result.put("excludeEngines", Collections.emptyList());
             result.put("includeTags", Collections.emptyList());
             result.put("excludeTags", Collections.emptyList());
+        }
+        if (task.getOptions() instanceof TestNGOptions) {
+            TestNGOptions options = (TestNGOptions) task.getOptions();
+            // Use this Test task's registration order, not a project-wide union.
+            result.put("listeners", new ArrayList<>(options.getListeners()));
+            result.put("useDefaultListeners", options.getUseDefaultListeners());
+            result.put("includeGroups", sorted(options.getIncludeGroups()));
+            result.put("excludeGroups", sorted(options.getExcludeGroups()));
         }
         return result;
     }

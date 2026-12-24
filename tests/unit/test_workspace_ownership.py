@@ -135,6 +135,7 @@ def test_fast_test_initialization_failure_closes_worker_then_releases_slot(tmp_p
     closed = []
     compiler = SimpleNamespace(close=lambda: closed.append(True))
     world = SimpleNamespace(configuration_stamps={}, compilation_configuration={"options": {}},
+                            compile_environment={}, backend_selection={},
                             project_root=tmp_path, module_root=tmp_path, modules=(),
                             target_java_home=tmp_path, build_system="maven")
     manager = FastTestManager()
@@ -146,7 +147,7 @@ def test_fast_test_initialization_failure_closes_worker_then_releases_slot(tmp_p
     monkeypatch.setattr("jolink_runtime.launch.fast_test_manager.initialize_compile_session", fail)
     try:
         with pytest.raises(RuntimeError, match="initial build failed"):
-            manager._start_build_world(attempt=SimpleNamespace(require_not_cancelled=lambda: None),
+            manager._start_build_world(attempt=SimpleNamespace(require_not_cancelled=lambda: None, compile_details={}),
                                        world=world, build_jdk=SimpleNamespace(home=tmp_path))
         assert closed == [True]
         again = claim(store, tmp_path)

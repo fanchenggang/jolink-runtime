@@ -15,7 +15,7 @@ joLink 不提供编辑器界面，而是通过 MCP，将增量编译、测试、
 当测试、日志和接口响应不足以解释问题时，还可以使用断点、异常事件、调用栈和变量。
 
 免费、本地运行。不需要 joLink 账号、额外模型 API Key 或另外启动一个编程 Agent。
-使用你现有的 Agent，通过 MCP 接入；英文 Skill 帮助它发现和使用这些能力。
+使用你现有的 Agent，通过 MCP 接入。
 
 ## 安装
 
@@ -25,36 +25,31 @@ joLink 不提供编辑器界面，而是通过 MCP，将增量编译、测试、
 ```text
 按照这份文档：
 https://github.com/L1ch404/jolink-runtime/blob/main/INSTALL.zh-CN.md
-为我当前使用的 Agent 安装 joLink MCP 和英文 Skill。
-为该 Agent 启用跨项目生效的全局 Java 自动验证准则。
-默认用户级安装，保留现有配置。
-检查已保存的配置、Skill 和规则。如果需要客户端界面操作或重新加载，
-请停止并告诉我如何操作，连接与规则加载的验证留到重新加载后的会话。
+只读公共流程和当前客户端对应的那一份分册，为我安装 joLink MCP。
+为该 Agent 启用可选的本地 Java 项目发现 Hook：优先在第 1、6、11… 轮提醒，不支持时仅在会话启动时提醒。
+默认用户级安装，只安装当前客户端支持的组件，不写全局规则，保留已有配置。
+检查已保存的配置和已选组件。如需我审核或重新加载，请停止并告诉我怎么做，
+把连接和加载验证留到新会话。
 ```
 
-> [!WARNING]
-> 按上面的提示词安装，会为当前 Agent 添加跨项目生效的全局 Java 验证规则。
-> 这会引导 Agent 主动执行更多测试和运行验证，可能增加 token 消耗，并延长任务完成时间。
-> 如果不需要这条全局规则，请在发送提示词前删除启用准则的那一行。
+> [!NOTE]
+> 完整提示词会在支持的客户端注册用户级命令 Hook。它在消息提交或会话启动时检查本地项目目录，
+> 发现 Maven、Gradle 或 Java 源码目录时，按上述频率给模型一条简短提示。脚本不保存或上传对话，也不运行测试。
+> joLink 启动时只从包内更新已安装且未修改的 Hook 脚本，不改客户端配置。
 
-3. 如果 Agent 提示需要重新加载，由你按提示重连 MCP 或重启客户端，再新建对话。
-   配置完成但尚未加载，不是安装失败。在加载后的对话里可以发送：
+3. 如有提示，先审核 Hook，再按需重连 MCP 或重启客户端。在 Java 项目中新建对话后，可以发送：
 
 ```text
-验证当前客户端已经配置的 joLink MCP 和 jolink-java Skill，不要重新安装。
-调用当前客户端暴露的 joLink 状态查询工具一次，并通过客户端的技能列表或加载入口确认 Skill。
-如果我启用过全局 Java 自动验证准则，同时通过客户端原生的指令查看入口确认它是否已加载。
-如果仍不可用或无法确认加载，说明情况后停止，不要另写验证脚本。
-不启动应用、不运行测试。
+验证当前客户端已经配置的 joLink MCP，不要重新安装。
+调用当前客户端暴露的 joLink 状态查询工具一次。
+如果安装了发现 Hook，通过客户端的 Hook 列表或日志检查审核和触发状态。
+无法确认加载的部分请说明后停止，不要另写验证脚本。不启动应用、不运行测试。
 ```
 
-安装文档覆盖 Codex、Claude Code、Cursor、VS Code/Copilot、CodeBuddy、Gemini CLI、
-OpenCode、Cline、Roo Code、Windsurf、Kiro 等客户端的官方接入方式。MCP 和 Skill 分开安装，
-所有客户端通过 `uvx jolink-runtime@latest` 启动 MCP，并使用同一份
-[英文 Skill](skills/jolink-java/SKILL.md)。
-MCP 负责执行，Skill 说明方法，可选的[全局验证准则](rules/jolink-java-verification.md)
-让 Agent 在 Java 实现任务中主动做适量验证，并跨项目生效。上面的提示词明确启用它；
-如果只需要 MCP 和 Skill，删掉启用准则的那一行即可。
+安装指南覆盖 Codex、Claude Code、Cursor、VS Code/Copilot、CodeBuddy、Gemini CLI、OpenCode、Cline、Roo Code、Windsurf 和 Kiro。
+MCP 通过 `uvx jolink-runtime@latest` 提供执行能力。
+[发现 Hook](src/jolink_runtime/discovery_hook.py) 只做提醒，不能替代 MCP 或证明它已连接。
+没有合适 Hook 的客户端仍可使用 MCP。旧版已安装的全局规则不会自动删除。
 
 ## 为什么需要 joLink
 
@@ -219,16 +214,22 @@ Agent 使用 `java_debugger` 在“中风险”分支设置断点，再次触发
 
 - 目标应用、Maven/Gradle、测试 JVM 继续使用项目的 JDK。
 - 编译 Worker 使用单独的运行环境，当前为 Eclipse 4.40 / JDT 3.46，默认私有
-  Temurin 21；可用 `JOLINK_WORKER_JAVA_HOME` 指向兼容的 64 位 JDK 17+。
+  Temurin 21 JRE；可用 `JOLINK_WORKER_JAVA_HOME` 指向兼容的 64 位运行环境。
+  处理器需要 JDK 专属能力时，可通过同一设置使用完整 JDK；项目构建仍需要项目 JDK。
+- MCP 启动后后台预下载 Lombok 1.18.48 Agent，只有需要 Lombok 的 JDT 编译才加载它。
+  项目依赖、处理器路径和原生构建不变。
+  生成的注解和 Jackson 属性可能与项目版本不同，涉及接口契约时请用原生构建复核。
 - 当前编译引擎覆盖 Java 8 至 26 的 source/target 级别，产品回归已实测
   Java 8、11、17、21，不将其他组合一概算作已验证。
 - 已有 Probe 模型、JDT workspace 和构建状态可持久复用。被跟踪的 POM、父 POM、
   多模块配置或 Gradle 配置变化会刷新模型；外部脚本/隐藏输入等已知缺口仍见跟进文档。
 - 完整打包、发布及正式 CI 验证继续使用项目原生 Maven/Gradle 工作流。
 
-首次缺少 Worker JDK/Eclipse 资产时会下载，后续复用。默认官方源；JDT 发布版可设置
-`JOLINK_DOWNLOAD_MIRROR=cn` 使用已有镜像链，也可选择批准的自定义镜像。镜像不等于
-保证可达，校验机制不变。这个设置不负责 uv/Python/PyPI 或 Skill 的下载。
+Worker JRE、Eclipse 和 Lombok Agent 下载后缓存复用。默认使用官方源。
+设置 `JOLINK_DOWNLOAD_MIRROR=cn` 后，JRE 优先走 joLink 自建镜像，Eclipse 优先走清华；
+失败后尝试另一镜像，最后回到官方源。Lombok 依次尝试阿里云、华为云和 Maven Central。
+自建镜像记录下载请求和来源 IP，用于排障和统计。
+也可指定自定义镜像。校验机制不变，不影响 uv/Python/PyPI 或安装文档的下载。
 
 详见 [Worker/JDK 说明](docs/jdt-346-upgrade.zh-CN.md)、[下载镜像](docs/runtime-download-mirror.zh-CN.md)、
 [多模块编译](docs/gradle-modules.zh-CN.md)、[兼容性跟进](docs/java-compatibility-followup-2026-09.md)。
@@ -247,6 +248,19 @@ macOS/Linux: $XDG_CACHE_HOME/jolink-runtime/logs/mcp.log
 本地路径读取，文件仍照常写入。`JOLINK_LOG_LEVEL`
 默认 `WARNING`；`INFO` 增加编译/缓存/生命周期摘要，`DEBUG` 更详细，`OFF` 关闭。
 日志分享前检查并脱敏，尤其是公司项目路径、配置和应用输出。
+
+失败时先看返回的 `diagnostic`。后台任务可在 `java_status(action=status)` 查看对应操作的摘要；
+如果 `outcome=unknown`，操作可能已经执行，先核对实际行为，不要自动重复求值或热替换。
+出现 `diagnostic_file` 时，它指向独立保存的本地 `summary.json`。不要直接公开原始归档。
+
+可用随包提供的 `jolink-diagnostics` 生成 GitHub Issue 草稿。以下命令在仓库根目录使用当前源码：
+
+```sh
+uvx --from . jolink-diagnostics "/path/to/summary.json" --output issue.md
+```
+
+命令只读取指定的摘要，按选定字段生成 Markdown，不附带原始日志、源码、求值表达式或本机路径，
+也不会上传。省略 `--output` 可直接预览。分享前请检查内容，补充复现步骤和预期结果。
 
 `java_status(action=status)` 默认只返回就绪状态、进程/调试状态、当前操作和最近更新/测试摘要。
 `java_status(action=status, details=true)` 按需读取当前启动错误、完整 `last_reload`、编译缓存和内部耗时。
@@ -287,14 +301,13 @@ uv run python scripts/jolink_mcp_dev_client.py
 JOLINK_RUN_MCP_JAVA_E2E=1 uv run pytest -q -m mcp_java_e2e tests/e2e/test_stdio_mcp_java.py
 ```
 
-安装模板检查、Skill 元数据与示例参数检查不等于真实 Agent 的发现率验证；后者需要在
+安装模板与示例参数检查不等于真实 Agent 的发现率验证；后者需要在
 各客户端的新会话中实际使用。当前分支包含的历史实验/验证记录，也不代表所有组合均
 可用于正式构建。
 
 ## 更多文档
 
 - [中文安装说明](https://github.com/L1ch404/jolink-runtime/blob/main/INSTALL.zh-CN.md)
-- [英文 Skill](skills/jolink-java/SKILL.md)
 - [MCP 接口](docs/mcp-contract-v0.1.md)
 - [Fast Test](docs/fast-test-v0.1.zh-CN.md)
 - [Restart](docs/project-restart.zh-CN.md)

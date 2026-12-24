@@ -68,6 +68,38 @@ def test_file_properties_override_legacy_properties(project):
     assert "-Dvalue=file" in runtime_options(e, project)[0]["jvm_arguments"]
 
 
+@pytest.mark.parametrize("name", ["unit", "it"])
+def test_explicit_jvm_precedes_toolchain_and_extra_runtime_facts_stay_local(project, name):
+    extra = """<jdkToolchain><version>11</version></jdkToolchain>
+    <additionalClasspathDependencies><dependency><artifactId>library</artifactId></dependency></additionalClasspathDependencies>
+    <promoteUserPropertiesToSystemProperties>true</promoteUserPropertiesToSystemProperties>
+    <systemPropertyVariables><value>pom</value></systemPropertyVariables>
+    <useManifestOnlyJar>false</useManifestOnlyJar><reportTestTimestamp>true</reportTestTimestamp>
+    <stackTraceFilterPrefixes><prefix>a</prefix></stackTraceFilterPrefixes>"""
+    facts = dict(testJavaExecutable="tool/bin/java", additionalTestClasspath=["library.jar"],
+                 userPropertiesPrivate={"value": "cli"})
+    opts, notes = runtime_options(execution(name, extra=extra, **facts), project)
+    assert not notes and not opts["use_manifest_only_jar"]
+    assert opts["java_executable"] == Path("tool/bin/java")
+    assert opts["additional_classpath"] == (Path("library.jar"),)
+    assert opts["jvm_arguments"] == ("-ea", "-Dvalue=cli")
+    with_jvm = execution(name, extra=extra+"<jvm>direct/java</jvm>", **facts)
+    assert runtime_options(with_jvm, project)[0]["java_executable"] == project.module_root / "direct/java"
+    with pytest.raises(FastTestError) as error:
+        runtime_options(execution(name, extra=extra), project)
+    assert error.value.context["unsupported_configuration_names"] == [
+        "additionalClasspathDependencies", "promoteUserPropertiesToSystemProperties"]
+
+
+def test_new_scheduling_and_reporting_options_do_not_reject_explicit_selection(project):
+    opts, notices = runtime_options(execution(extra="""
+       <runLastFailed>true</runLastFailed><failOnFlakeCount>2</failOnFlakeCount>
+       <debugForkedProcess>false</debugForkedProcess><stackTraceMaxFrames>10</stackTraceMaxFrames>
+       <useManifestOnlyJar>true</useManifestOnlyJar><skipExec>true</skipExec>"""), project)
+    assert opts["use_manifest_only_jar"]
+    assert notices == ["failOnFlakeCount", "runLastFailed"]
+
+
 def test_system_loader_transport_flag_does_not_reject_standalone_runner(project):
     disabled, _ = runtime_options(execution(extra="<useSystemClassLoader>false</useSystemClassLoader>"), project)
     enabled, _ = runtime_options(execution(extra="<useSystemClassLoader>true</useSystemClassLoader>"), project)
@@ -79,6 +111,18 @@ def test_modern_property_container_accepts_named_property_entries(project):
         extra="<systemPropertyVariables>\n<property><name>path</name><value>folder</value></property>\n</systemPropertyVariables>"
     )
     assert runtime_options(e, project)[0]["jvm_arguments"] == ("-ea", "-Dpath=folder")
+
+
+@pytest.mark.parametrize("kind", ["unit", "it"])
+def test_listener_names_belong_to_the_selected_execution_not_a_compiler(project, kind):
+    properties = """<properties>
+        <property><name>listener</name><value>demo.Z, demo.A</value></property>
+        <property><name>usedefaultlisteners</name><value>false</value></property>
+    </properties>"""
+    options, changes = runtime_options(execution(kind, extra=properties), project)
+    assert options["framework_options"] == {"listeners": "demo.Z, demo.A", "use_default_listeners": "false"}
+    assert "framework" not in options and not changes
+    assert not runtime_options(execution(kind), project)[0]["framework_options"]
 
 
 def test_development_policy_reports_fork_isolation_changes(project):

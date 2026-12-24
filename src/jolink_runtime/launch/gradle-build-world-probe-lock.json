@@ -1,12 +1,17 @@
 {
   "class_major": 52,
-  "probe_version": "0.1.0-modules28-fork1",
+  "probe_version": "0.1.0-modules37-fork1",
   "schema": "jolink.gradle-build-world-probe.product-lock.v1",
-  "sha256": "62d3d3b0a5331b835e1a795a70972d61bb3fb37cf1f50e8a10e69c3c60b33050",
+  "sha256": "6a0dedb6ea46e4fd6e3de58d22e5538389e49266017190efe8b5154d11996df2",
   "supported_gradle_versions": [
+    "4.10.2",
+    "5.2.1",
+    "6.7.1",
+    "6.8.3",
     "7.4.2",
     "8.10",
-    "8.14"
+    "8.14",
+    "9.9.2"
   ],
   "task_prefix": "jolinkExportBuildWorld_"
 }

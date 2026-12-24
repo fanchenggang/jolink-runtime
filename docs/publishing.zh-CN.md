@@ -22,8 +22,11 @@
    PyPI 使用这份 README 作为包描述；只改 GitHub 页面不能补到已发布的旧包中。
 4. 完成本地验证，把发布提交推到 `main`，确认该提交的 CI 通过。
 
-`server.json` 登记的是 PyPI 包和本地 `uvx`/stdio 启动方式，配套 Skill 仍按安装文档
-单独安装。下载源默认 `official`，国内用户可选 `cn`；编译后内存回收默认启用。
+`server.json` 登记的是 PyPI 包和本地 `uvx`/stdio 启动方式。源码包同时保留中英文安装入口
+和 `docs/install/` 下的客户端分册。wheel 和源码包包含发现 Hook。首次注册用
+`uvx --from jolink-runtime@latest jolink-discovery install <客户端>`；
+后续 MCP 启动只同步已安装且未修改的托管脚本，不修改客户端配置。
+下载源默认 `official`，国内用户可选 `cn`；编译后内存回收默认启用。
 
 ## 在 GitHub 上操作
 
@@ -37,10 +40,10 @@ Publishing；Registry 使用工作流的 GitHub OIDC 身份认证，无需额外
 发布任务使用同一份构建产物里的 `server.json`。只有 Windows 验证和 PyPI 发布均成功，
 才会运行 Registry 发布。工作流最后回读准确的 Registry 名称、版本、包和启动方式。
 
-本轮版本为 `0.1.0a10`，发布后检查：
+本轮版本为 `0.1.0a14`，发布后检查：
 
-- [PyPI 0.1.0a10](https://pypi.org/project/jolink-runtime/0.1.0a10/)
-- [官方 MCP Registry 0.1.0a10 条目](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.L1ch404%2Fjolink-runtime/versions/0.1.0a10)
+- [PyPI 0.1.0a14](https://pypi.org/project/jolink-runtime/0.1.0a14/)
+- [官方 MCP Registry 0.1.0a14 条目](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.L1ch404%2Fjolink-runtime/versions/0.1.0a14)
 
 ## 某一步失败时
 

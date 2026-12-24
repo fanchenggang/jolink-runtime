@@ -11,6 +11,8 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+from . import compile_observation as observation
 from ..core.diagnostic_logging import log_diagnostic
 from .workspace_ownership import try_workspace_lock, worker_uses_workspace
 
@@ -146,7 +148,8 @@ class JdtWorkspaceLease:
         )
 
     def reset_for_full(self) -> None:
-        _remove_workspace(self.root)
+        with observation.measure("workspace_cleanup"):
+            _remove_workspace(self.root)
         self.reusable = False
         self._initialized = False
 
@@ -271,8 +274,10 @@ class JdtWorkspaceStore:
             str(root), reusable, reason, state.get("identity_fingerprint"), identity_fingerprint,
             lambda: json.dumps(_changed_fields(previous_fields, identity), ensure_ascii=True),
         )
+        observation.workspace_claimed(reusable, reason)
         if not reusable:
-            _remove_workspace(root)
+            with observation.measure("workspace_cleanup"):
+                _remove_workspace(root)
         lease = JdtWorkspaceLease(
             root=root,
             state_file=state_file,

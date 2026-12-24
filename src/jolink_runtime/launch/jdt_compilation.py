@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 
 from .build_world_identity import build_world_fingerprint
+from .lombok_agent import ensure_agent, worker_agents
 from .java_source_layout import source_relative_path
 from .jdt_compile_session import (
+    JdtCompileError,
     PersistentJdtCompileSession,
     discover_target_system_entries,
     lombok_worker_jvm_arguments,
@@ -18,7 +20,7 @@ from .jdt_modules import ModuleCompileSession, compilation_modules, module_name,
 from .gradle_native_session import GradleNativeSession
 from .native_compile_session import NativeCompileSession
 from .maven_native_session import MavenNativeSession
-from .gradle_probe import environment_input_stamps
+from .configuration_inputs import environment_input_stamps
 
 logger = logging.getLogger(__name__)
 
@@ -82,12 +84,14 @@ def launch_compilation_configuration(plan):
         target_module=plan.module_root,
         source_roots=plan.source_roots, classpath_entries=plan.dependency_entries,
         source_encoding=plan.source_encoding, source_level=plan.source_level,
+        target_level=getattr(plan, "target_level", None) or plan.source_level,
+        release_level=getattr(plan, "release_level", None),
         method_parameters=plan.method_parameters,
         processor_entries=plan.processor_entries, processor_names=plan.processor_names,
         processor_options=plan.processor_options,
         generated_source_directory=plan.generated_source_directory,
         processor_source_roots=plan.processor_source_roots,
-        java_agents=tuple(f"{path}=ECJ" for path in plan.lombok_entries),
+        lombok_entries=plan.lombok_entries, java_agents=(),
         min_heap_mb=plan.worker_min_heap_mb, max_heap_mb=plan.worker_max_heap_mb,
         **module_compiler_options(plan),
     )
@@ -103,9 +107,12 @@ def test_compilation_configuration(world):
         source_roots=world.main_source_roots, classpath_entries=world.main_dependencies,
         test_source_roots=world.test_source_roots, test_classpath_entries=world.test_dependencies,
         source_encoding=world.source_encoding, source_level=world.source_level,
+        target_level=getattr(world, "target_level", None) or world.source_level,
+        release_level=getattr(world, "release_level", None),
         method_parameters=world.method_parameters,
         processor_entries=world.processor_entries, processor_names=world.processor_names,
         processor_options=world.processor_options, java_agents=world.java_agents,
+        lombok_entries=world.lombok_entries,
         generated_source_directory=world.generated_source_directory,
         processor_source_roots=world.processor_source_roots,
         extra_jvm_arguments=world.extra_worker_jvm_arguments,
@@ -114,7 +121,7 @@ def test_compilation_configuration(world):
     )
 
 
-def capture_compilation_configuration(*, target_java_home, modules=(), target_module=None,
+def capture_compilation_configuration(*, target_java_home, modules=(), target_module=None, lombok_entries=(),
                                       split_tests=False, **options):
     """Capture the constructor arguments once after Probe; cache hits only read JSON."""
     target_java_home = Path(target_java_home)
@@ -123,7 +130,7 @@ def capture_compilation_configuration(*, target_java_home, modules=(), target_mo
         "module_root": target_module,
         **options,
         "classpath_entries": (
-            *discover_target_system_entries(target_java_home, options["source_level"]),
+            *discover_target_system_entries(target_java_home, options.get("target_level") or options["source_level"]),
             *options["classpath_entries"],
         ),
     }
@@ -140,10 +147,17 @@ def capture_compilation_configuration(*, target_java_home, modules=(), target_mo
     scopes = [m for m in options.get("modules", {}).values()]
     if split_tests:
         scopes += [m["test_compiler"] for m in scopes if m.get("test_compiler")]
+    # Use the provider's processor selection, never the classpath or JAR name.
+    project_lombok = tuple(dict.fromkeys(
+        p for scope in scopes for p in scope.get("lombok_entries", ())
+    )) if scopes else tuple(map(str, lombok_entries))
+    extra_agents = options["java_agents"]
+    options["java_agents"], lombok = worker_agents(project_lombok, extra_agents)
+    outputs.update(str(Path(p)) for scope in scopes for p in scope.get("generation_stage", {}).get("outputs", ()))
     binaries = dict.fromkeys((
         *options["classpath_entries"], *options["test_classpath_entries"],
         *options["processor_entries"],
-        *(agent.split("=", 1)[0] for agent in options["java_agents"]),
+        *project_lombok, *(agent.partition("=")[0] for agent in extra_agents),
         *(p for scope in scopes for key in ("classpath", "test_classpath", "processor_entries", "lombok_entries")
           for p in scope.get(key, ())),
     ))
@@ -152,7 +166,7 @@ def capture_compilation_configuration(*, target_java_home, modules=(), target_mo
         javac_executable=target_java_home / "bin" / ("javac.exe" if os.name == "nt" else "javac"),
         compile_classpath=(Path(p) for p in binaries if str(Path(p)) not in outputs),
     )
-    return {"options": options, "binary_inputs": binary_inputs}
+    return {"options": options, "binary_inputs": binary_inputs, **({"lombok": lombok} if lombok else {})}
 
 
 def compile_session_identity(configuration, *, candidate, worker_java, build_java_home=None):
@@ -160,12 +174,16 @@ def compile_session_identity(configuration, *, candidate, worker_java, build_jav
     if configuration.get("gradle_native") or configuration.get("maven_native"):
         return {**configuration, "build_java_home": str(build_java_home)}
     options = dict(configuration["options"])
+    if any(m.get("generation_stage") or m.get("test_compiler", {}).get("generation_stage")
+           for m in options.get("modules", {}).values()):
+        options["generation_java_home"] = str(build_java_home)
     options["extra_jvm_arguments"] = [
         *options["extra_jvm_arguments"],
-        *lombok_worker_jvm_arguments(worker_java.major, lombok_enabled=bool(options["java_agents"])),
+        *lombok_worker_jvm_arguments(worker_java.major, lombok_enabled=bool(configuration.get("lombok"))),
     ]
     return {"worker": candidate.root.name, "worker_java_home": str(worker_java.home),
-            "options": options, "binary_inputs": configuration["binary_inputs"]}
+            "options": options, "binary_inputs": configuration["binary_inputs"],
+            **({"lombok_policy": configuration["lombok"]["policy"]} if configuration.get("lombok") else {})}
 
 
 def reuse_compile_session(workspace, compiler, configuration, *, candidate, worker_java,
@@ -187,6 +205,14 @@ def open_compile_session(configuration, *, store, project_root, module_root,
     """Bind the saved compiler arguments to the selected Worker and workspace."""
     identity = compile_session_identity(configuration, candidate=candidate,
                                        worker_java=worker_java, build_java_home=build_java_home)
+    if configuration.get("lombok"):
+        try:
+            ensure_agent()
+        except JdtCompileError as exc:
+            info = configuration["lombok"]
+            exc.context["lombok"] = {"project_versions": info["project_versions"],
+                                      "requested_agent_version": info["agent_version"]}
+            raise
     workspace = store.claim(project_root=project_root, module_root=module_root, identity=identity)
     if configuration.get("gradle_native") or configuration.get("maven_native"):
         factory = MavenNativeSession if configuration.get("maven_native") else GradleNativeSession
@@ -219,7 +245,7 @@ def initialize_compile_session(compiler, *, reuse_workspace, run_operation=None,
     result = compiler.start(reuse_workspace=True, build_on_reuse=False) if reuse_workspace else compiler.start()
     if reuse_workspace:
         changed = compiler.workspace_source_changes()
-        if changed:
+        if changed or getattr(compiler, "generation_pending", False):
             result = compiler.compile(changed)
     return result
 

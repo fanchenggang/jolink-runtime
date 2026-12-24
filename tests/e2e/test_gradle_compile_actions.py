@@ -19,23 +19,27 @@ def _write(path, value):
 
 
 @pytest.mark.mcp_java_e2e
-@pytest.mark.parametrize("layout", ["project-main", "project-main-explicit", "upstream-plugin", "project-test",
+@pytest.mark.parametrize("layout", ["project-main", "project-main-explicit", "upstream-plugin", "upstream-listener", "project-test",
                                     "javac-main", "javac-test"])
 def test_gradle_java_compile_actions_are_applied_to_the_correct_scope(tmp_path, layout):
     require_real_mcp_java_e2e()
     gradle = os.environ.get("JOLINK_FAST_TEST_GRADLE")
-    home = os.environ.get("JOLINK_TEST_JAVA17_HOME")
+    version = os.environ.get("JOLINK_FAST_TEST_GRADLE_VERSION")
+    if not version:
+        pytest.skip("set JOLINK_FAST_TEST_GRADLE_VERSION")
+    major = int(version.split(".")[0])
+    legacy = major < 5
+    home = os.environ.get("JOLINK_TEST_JAVA8_HOME" if major < 7 else "JOLINK_TEST_JAVA17_HOME")
     if not gradle or not home:
-        pytest.skip("a local Gradle distribution and JDK 17 are required")
+        pytest.skip("a local Gradle distribution and its build JDK are required")
     root = tmp_path / "project"
-    multi, test_only = layout == "upstream-plugin", layout in {"project-test", "javac-test"}
+    multi, test_only = layout.startswith("upstream-"), layout in {"project-test", "javac-test"}
     native_args = layout.startswith("javac-")
     main_action = layout.startswith("project-main")
     app, owner = (root / "app", root / "producer") if multi else (root, root)
     wrapper = _write(root / ("gradlew.bat" if os.name == "nt" else "gradlew"),
                      f'@call "{gradle}" %*\r\n' if os.name == "nt" else f'#!/bin/sh\nexec "{gradle}" "$@"\n')
     wrapper.chmod(0o755)
-    version = os.environ["JOLINK_FAST_TEST_GRADLE_VERSION"]
     _write(root / "gradle/wrapper/gradle-wrapper.properties",
            f"distributionUrl=https://services.gradle.org/distributions/gradle-{version}-bin.zip\n")
     _write(root / "settings.gradle", "rootProject.name='compile-action'\n" + ("include 'app','producer'\n" if multi else ""))
@@ -69,6 +73,11 @@ def test_gradle_java_compile_actions_are_applied_to_the_correct_scope(tmp_path, 
         mode = ("def mode = prepareMode.map { new File(it.destinationDir, 'weave-mode.txt') }"
                 if layout == "project-main" else """task.dependsOn prepareMode
                 def mode = layout.buildDirectory.file('compiler-config/weave-mode.txt').map { it.asFile }""")
+        if legacy:
+            # Gradle 4 does not infer the Copy dependency through Provider.map.
+            if layout == "project-main-explicit":
+                mode = "def mode = providers.provider { file('build/compiler-config/weave-mode.txt') }"
+            mode = "task.dependsOn prepareMode\n" + mode
         transform = """
             MODE_INPUT
             FileTree overrides = project.fileTree('optional-mode') { include '**/*.rule' }
@@ -78,7 +87,12 @@ def test_gradle_java_compile_actions_are_applied_to_the_correct_scope(tmp_path, 
     else:
         transform = transform.replace("PREFIX", "'new'")
     if multi:
-        _write(root / "build.gradle", "")
+        events = tmp_path / "scheduled.txt"
+        _write(root / "build.gradle", """
+gradle.taskGraph.whenReady { graph ->
+    file(EVENTS).append(graph.allTasks.collect { it.path }.join(',') + '\\n')
+}
+""".replace("EVENTS", json.dumps(events.as_posix())))
         _write(app / "build.gradle", java + consumer + "dependencies {implementation project(':producer')}\n")
         # A plugin, applied before the Java plugin, configures a lazily created task.
         plugin = """
@@ -91,7 +105,18 @@ def test_gradle_java_compile_actions_are_applied_to_the_correct_scope(tmp_path, 
             }
             apply plugin: PayloadPlugin
         """
-        _write(owner / "build.gradle", plugin.replace("ACTION", transform) + java)
+        if layout == "upstream-listener":
+            # The JavaCompile actions themselves are stock. A graph callback
+            # supplies an additional output on the producer's classpath.
+            _write(owner / "build.gradle", java + """
+def stamp = file('build/classes/java/main/example/hook.txt')
+compileJava.outputs.file(stamp)
+gradle.taskGraph.afterTask { task, state ->
+    if (task.path == ':producer:compileJava' && !state.failure) stamp.text = 'new'
+}
+""")
+        else:
+            _write(owner / "build.gradle", plugin.replace("ACTION", transform) + java)
     else:
         task = "compileTestJava" if test_only else "compileJava"
         if native_args:
@@ -103,15 +128,24 @@ def test_gradle_java_compile_actions_are_applied_to_the_correct_scope(tmp_path, 
             }
             """
             transform = """task.options.compilerArgumentProviders.add(new WarningArgs(mode: project.file('warning-mode')))"""
-            if not test_only:
-                transform += "\ntask.options.compilerArgs.add('-XDenableSunApiLintControl')"
-        _write(owner / "build.gradle", java + consumer + mode_task + f"tasks.named('{task}', JavaCompile) {{ task ->\n" + transform + "\n}\n")
+            # Both native controls need a javac-only option. A declared file
+            # input alone no longer forces the entire graph through Gradle.
+            transform += "\ntask.options.compilerArgs.add('-XDenableSunApiLintControl')"
+        select = f"tasks.getByName('{task}')" if legacy else f"tasks.named('{task}', JavaCompile)"
+        _write(owner / "build.gradle", java + consumer + mode_task + select + " { task ->\n" + transform + "\n}\n")
 
     def payload(scope, name, value):
         return _write(owner / f"src/{scope}/java/example/{name}.java",
                       f'package example; public class {name} {{public static String value() {{return "{value}";}}}}\n')
 
-    payload("main", "Payload", "raw-marker-A")
+    upstream = payload("main", "Payload", "raw-marker-A")
+    if layout == "upstream-listener":
+        upstream.write_text("""package example;
+public class Payload { public static String value() {
+    try(java.io.InputStream in=Payload.class.getResourceAsStream("hook.txt")) {
+        return (in == null ? "missing" : new java.util.Scanner(in).next()) + "-marker-A";
+    } catch(Exception e) {throw new IllegalStateException(e);}
+}}""")
     if test_only:
         payload("test", "TestPayload", "raw-marker-A")
     if native_args:
@@ -136,8 +170,8 @@ public class App {
     _write(app / "src/test/java/example/PayloadTest.java", """package example;
 public class PayloadTest {
     @org.junit.Test public void verifiesExecutableClass() throws Exception {
-        String version = java.nio.file.Files.readString(java.nio.file.Paths.get(EXPECTED));
-        String prefix = java.nio.file.Files.readString(java.nio.file.Paths.get(EXPECTED_PREFIX));
+        String version = new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(EXPECTED)), "UTF-8");
+        String prefix = new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(EXPECTED_PREFIX)), "UTF-8");
         org.junit.Assert.assertEquals(prefix+"-marker-"+version, Payload.value());
         TEST_ASSERTION
     }
@@ -152,14 +186,21 @@ public class PayloadTest {
         env["LOCALAPPDATA"] = env["XDG_CACHE_HOME"]
     oracle = tmp_path / "native"
     shutil.copytree(root, oracle)
-    native = subprocess.run([str(oracle / wrapper.name), "--offline", "--no-daemon", ":app:test" if multi else ":test",
+    native = subprocess.run([str(oracle / wrapper.name), "--offline", "--no-scan", "--no-daemon", ":app:test" if multi else ":test",
                              "--tests", "example.PayloadTest"], cwd=oracle, env=env, capture_output=True, text=True, timeout=180)
     (tmp_path / "native.log").write_text(native.stdout + native.stderr, encoding="utf-8")
     assert native.returncode == 0, native.stdout + native.stderr
+    if multi:
+        events.write_text("")
     if native_args:
         _write(oracle / "warning-mode", "deny")
-        strict = subprocess.run([str(oracle / wrapper.name), "--offline", "--no-daemon", ":testClasses"],
+        strict = subprocess.run([str(oracle / wrapper.name), "--offline", "--no-scan", "--no-daemon", ":testClasses"],
                                 cwd=oracle, env=env, capture_output=True, text=True, timeout=180)
+        if major < 6 and not strict.returncode and "UP-TO-DATE" in strict.stdout:
+            forced = subprocess.run([*strict.args, "--rerun-tasks"], cwd=oracle, env=env,
+                                    capture_output=True, text=True, timeout=180)
+            assert forced.returncode != 0 and "-Werror" in forced.stdout + forced.stderr
+            pytest.xfail("Native Gradle did not invalidate JavaCompile after a provider-only edit")
         assert strict.returncode != 0 and "-Werror" in strict.stdout + strict.stderr
     if main_action:
         for path, value in (("weave-mode.txt", "alt"), ("optional-mode/nested/switch.rule", "opt")):
@@ -201,15 +242,26 @@ public class PayloadTest {
                     started = await call("java_application", dict(launch, timeout=0))
                     assert started.get("startup_state") == "ready", started
                     assert http() == expected()
-                    if test_only:
+                    if test_only or multi:
                         assert started["fast_update"]["strategy"] == "jdt_incremental", started
                     first = await check()
+                    if multi:
+                        assert first.get("compile_backend") != "gradle_native"
+                        assert events.read_text().count(":producer:compileJava") == (2 if reopened else 1)
+                        assert ":app:compileJava" not in events.read_text()
                     if native_args:
                         assert first.get("compile_backend") == "gradle_native", first
                     if reopened:
                         assert first.get("compiled_source_count") == 0, first
                         return
                     assert (await check()).get("compiled_source_count") == 0
+                    if multi:
+                        before = events.read_text()
+                        source = app / "src/main/java/example/App.java"
+                        source.write_text(source.read_text().replace("Payload.value()", 'Payload.value().trim()'))
+                        assert (await check())["compiled_source_count"] == 1
+                        assert (await call("java_application", dict(action="restart", hotswap=False)))["ok"]
+                        assert http() == expected() and events.read_text() == before
                     if native_args:
                         # Only change the provider's declared input: no Java change masks a stale native session.
                         _write(root / "warning-mode", "deny")
@@ -222,7 +274,10 @@ public class PayloadTest {
                         _write(root / "warning-mode", "allow")
                         await check()
                     previous = expected()
-                    payload("main", "Payload", "raw-marker-B")
+                    if layout == "upstream-listener":
+                        upstream.write_text(upstream.read_text().replace("-marker-A", "-marker-B"))
+                    else:
+                        payload("main", "Payload", "raw-marker-B")
                     if test_only:
                         payload("test", "TestPayload", "raw-marker-B")
                     version_file.write_text("B", encoding="utf-8")
@@ -230,6 +285,9 @@ public class PayloadTest {
                     assert http() == previous, "test compilation changed the live application"
                     updated = await call("java_application", dict(action="restart", timeout=0))
                     assert updated.get("ok") and http() == expected(), updated
+                    if multi:
+                        assert events.read_text().count(":producer:compileJava") == 2
+                        assert ":app:compileJava" not in events.read_text()
                     if test_only:
                         assert updated.get("compile_backend") != "gradle_native", updated
                     if main_action:
